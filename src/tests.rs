@@ -11,6 +11,32 @@ fn at(value: &str) -> NaiveDateTime {
 }
 
 #[test]
+fn activity_project_choices_use_current_projects_from_todos() {
+    use crate::todos::ListKind;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::new(directory.path().to_owned()).unwrap();
+    assert!(store.todos().unwrap().project_names().is_empty());
+    let mut tasks = store.todos().unwrap();
+    let first = tasks
+        .edit_list(None, "Zentrale", ListKind::Project)
+        .unwrap();
+    tasks
+        .edit_list(None, "Aufgaben ohne Projekt", ListKind::TaskList)
+        .unwrap();
+    tasks.edit_list(None, "a-Team", ListKind::Project).unwrap();
+    store.save_todos(&tasks).unwrap();
+    assert_eq!(
+        store.todos().unwrap().project_names(),
+        ["a-Team", "Zentrale"]
+    );
+    tasks
+        .edit_list(Some(first), "Umgestellt", ListKind::TaskList)
+        .unwrap();
+    store.save_todos(&tasks).unwrap();
+    assert_eq!(store.todos().unwrap().project_names(), ["a-Team"]);
+}
+
+#[test]
 fn todo_reminders_only_include_pending_items_and_can_be_rescheduled() {
     use crate::todos::{ListKind, Todos};
     let mut tasks = Todos::default();

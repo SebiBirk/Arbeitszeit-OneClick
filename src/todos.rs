@@ -43,6 +43,17 @@ pub struct Todos {
 }
 
 impl Todos {
+    pub fn project_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .lists
+            .iter()
+            .filter(|list| list.kind == ListKind::Project)
+            .map(|list| list.name.clone())
+            .collect();
+        names.sort_by_cached_key(|name| name.to_lowercase());
+        names
+    }
+
     pub fn edit_list(
         &mut self,
         id: Option<Uuid>,

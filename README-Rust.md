@@ -14,7 +14,7 @@ Wer nur die portable Variante verwendet hat, kann den Tracker im Infobereich bee
 
 - **Übersicht** zeigt erfasste Nettozeit, Tagesziel, voraussichtliche Zielzeit, Pause und den Wochenverlauf.
 - **Historie** erlaubt Tageskorrekturen samt Pausenzeiten. Tage mit Tätigkeiten ohne Arbeitszeitzeile sind markiert. Wochen- und Monatsberichte öffnen im Browser und lassen sich dort drucken oder als PDF speichern.
-- **Tätigkeiten** bietet Suche, Monats- und Projektfilter sowie Projektstunden. Einträge lassen sich rückwirkend anlegen, bearbeiten und löschen.
+- **Tätigkeiten** bietet Suche, Monats- und Projektfilter sowie Projektstunden. Einträge lassen sich rückwirkend anlegen, bearbeiten und löschen. Projekte aus **Aufgaben** stehen zur Auswahl. Projektnamen und Projektnummern können auch frei eingegeben werden.
 - **Aufgaben** verwaltet Projekte und Aufgabenlisten mit mehreren To-dos. Für einzelne To-dos lassen sich Datum, Uhrzeit und eine einmalige Windows-Erinnerung einstellen. Der Hintergrundtracker verschickt fällige Erinnerungen auch bei geschlossener Anzeige und holt sie beim nächsten Start nach.
 - **Einstellungen** enthält ein helles und dunkles Design, Ziele, Start-Offset, Inaktivitätsschwelle, Pausenfenster und optionalen Windows-Autostart.
 

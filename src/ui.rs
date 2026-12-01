@@ -120,6 +120,8 @@ struct ActivityForm {
     id: Option<String>,
     day: String,
     project: String,
+    available_projects: Vec<String>,
+    project_load_error: Option<String>,
     description: String,
     hours: String,
     delete: bool,
@@ -422,15 +424,14 @@ impl App {
     }
 
     fn start_activity(&mut self, day: NaiveDate) {
-        self.activity = ActivityForm {
+        self.open_activity(ActivityForm {
             day: day.format("%d.%m.%Y").to_string(),
             ..ActivityForm::default()
-        };
-        self.activity_editor = true;
+        });
     }
 
     fn edit_activity(&mut self, entry: &Entry) {
-        self.activity = ActivityForm {
+        self.open_activity(ActivityForm {
             id: Some(entry.id.clone()),
             day: date(&entry.datum)
                 .map(|day| day.format("%d.%m.%Y").to_string())
@@ -438,8 +439,16 @@ impl App {
             project: entry.projekt.clone(),
             description: entry.beschreibung.clone(),
             hours: comma(entry.stunden),
-            delete: false,
-        };
+            ..ActivityForm::default()
+        });
+    }
+
+    fn open_activity(&mut self, mut form: ActivityForm) {
+        match self.store.todos() {
+            Ok(todos) => form.available_projects = todos.project_names(),
+            Err(error) => form.project_load_error = Some(error.to_string()),
+        }
+        self.activity = form;
         self.activity_editor = true;
     }
 
@@ -1410,18 +1419,43 @@ impl App {
                         .desired_rows(3)
                         .desired_width(410.0),
                 );
+                ui.label("Projekt");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.activity.project)
+                            .hint_text("Projektname oder Projektnummer")
+                            .desired_width(243.0),
+                    );
+                    ui.add_enabled_ui(!self.activity.available_projects.is_empty(), |ui| {
+                        egui::ComboBox::from_id_salt("activity-project")
+                            .selected_text("Projekt auswählen")
+                            .height(230.0)
+                            .show_ui(ui, |ui| {
+                                for name in &self.activity.available_projects {
+                                    if ui
+                                        .selectable_label(&self.activity.project == name, name)
+                                        .clicked()
+                                    {
+                                        self.activity.project.clone_from(name);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    })
+                    .response
+                    .on_disabled_hover_text("Unter Aufgaben ein Projekt anlegen.");
+                });
+                if let Some(error) = &self.activity.project_load_error {
+                    ui.label(
+                        RichText::new(format!("Projektauswahl nicht verfügbar: {error}"))
+                            .color(paint.warning),
+                    );
+                }
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label("Datum");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.activity.day).desired_width(98.0),
-                        );
-                    });
-                    ui.vertical(|ui| {
-                        ui.label("Projekt");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.activity.project)
-                                .desired_width(146.0),
                         );
                     });
                     ui.vertical(|ui| {
