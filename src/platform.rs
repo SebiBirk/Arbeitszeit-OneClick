@@ -1,14 +1,16 @@
-use crate::store::Result;
-use chrono::Duration;
+use crate::store::{Result, Store};
+use chrono::{Duration, Local};
 use std::{
     io,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration as StdDuration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_ABANDONED,
+        WAIT_OBJECT_0,
     },
     System::{
         SystemInformation::GetTickCount,
@@ -16,7 +18,14 @@ use windows_sys::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
-        WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+        Shell::{
+            NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NOTIFYICONDATAW, Shell_NotifyIconW,
+        },
+        WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, IDI_INFORMATION, LoadIconW, MB_ICONERROR,
+            MB_OK, MessageBoxW,
+        },
     },
 };
 
@@ -247,5 +256,149 @@ pub fn show_error(error: &dyn std::error::Error) {
             title.as_ptr(),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+#[derive(Default)]
+pub struct ReminderNotifier {
+    window: HWND,
+    until: Option<Instant>,
+    retry_after: Option<Instant>,
+}
+
+impl ReminderNotifier {
+    pub fn poll(&mut self, store: &Store) {
+        let current = Instant::now();
+        if self.until.is_some_and(|until| until <= current) {
+            self.remove_icon();
+        }
+        if self.retry_after.is_some_and(|retry| retry > current) {
+            return;
+        }
+        let now = Local::now().naive_local();
+        if !store
+            .todos()
+            .is_ok_and(|todos| !todos.due_reminders(now).is_empty())
+        {
+            return;
+        }
+
+        if self.deliver(store, now).is_err() {
+            self.retry_after = Some(current + StdDuration::from_secs(30));
+        }
+    }
+
+    fn deliver(&mut self, store: &Store, now: chrono::NaiveDateTime) -> Result<()> {
+        let _guard = data_lock()?;
+        let mut todos = store.todos()?;
+        let due = todos.due_reminders(now);
+        let Some(first) = due.first() else {
+            return Ok(());
+        };
+        let title = if due.len() == 1 {
+            "To-do fällig".to_owned()
+        } else {
+            format!("{} To-dos fällig", due.len())
+        };
+        let list = todos.lists.iter().find(|list| list.id == first.list);
+        let message = if due.len() == 1 {
+            list.map(|list| format!("{} · {}", list.name, first.title))
+                .unwrap_or_else(|| first.title.clone())
+        } else {
+            format!(
+                "{} und {} weitere. Öffne Aufgaben in Arbeitszeit.",
+                first.title,
+                due.len() - 1
+            )
+        };
+        if !self.show(&title, &message) {
+            return Err("Windows hat die To-do-Erinnerung noch nicht angenommen.".into());
+        }
+        let ids: std::collections::HashSet<_> = due.iter().map(|todo| todo.id).collect();
+        for item in &mut todos.items {
+            if ids.contains(&item.id) {
+                item.reminded = true;
+            }
+        }
+        store.save_todos(&todos)
+    }
+
+    fn show(&mut self, title: &str, message: &str) -> bool {
+        // The worker owns a separate notification-area icon and its window.
+        unsafe {
+            if self.window.is_null() {
+                self.window = CreateWindowExW(
+                    0,
+                    wide("STATIC").as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                if self.window.is_null() {
+                    return false;
+                }
+            }
+            let mut icon = self.icon_data();
+            if self.until.is_none() {
+                icon.uFlags = NIF_ICON | NIF_TIP;
+                icon.hIcon = LoadIconW(std::ptr::null_mut(), IDI_INFORMATION);
+                notification_text(&mut icon.szTip, "Arbeitszeit · Aufgaben");
+                if Shell_NotifyIconW(NIM_ADD, &icon) == 0 {
+                    return false;
+                }
+            }
+            icon.uFlags = NIF_INFO;
+            icon.dwInfoFlags = NIIF_INFO;
+            notification_text(&mut icon.szInfoTitle, title);
+            notification_text(&mut icon.szInfo, message);
+            self.until = Some(Instant::now() + StdDuration::from_secs(45));
+            if Shell_NotifyIconW(NIM_MODIFY, &icon) == 0 {
+                self.remove_icon();
+                return false;
+            }
+            true
+        }
+    }
+
+    fn icon_data(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.window,
+            uID: 1,
+            ..Default::default()
+        }
+    }
+
+    fn remove_icon(&mut self) {
+        if self.until.take().is_some() {
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &self.icon_data()) };
+        }
+    }
+}
+
+impl Drop for ReminderNotifier {
+    fn drop(&mut self) {
+        self.remove_icon();
+        if !self.window.is_null() {
+            unsafe { DestroyWindow(self.window) };
+        }
+    }
+}
+
+fn notification_text(buffer: &mut [u16], text: &str) {
+    let mut offset = 0;
+    for character in text.chars().filter(|character| *character != '\0') {
+        if offset + character.len_utf16() >= buffer.len() {
+            break;
+        }
+        character.encode_utf16(&mut buffer[offset..]);
+        offset += character.len_utf16();
     }
 }

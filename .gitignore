@@ -6,6 +6,7 @@ dist/
 Arbeitszeiten.csv
 Arbeitszeit_Taetigkeiten.csv
 taetigkeiten.json
+todos.json
 settings.json
 state.json
 control.json

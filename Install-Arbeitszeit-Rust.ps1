@@ -11,7 +11,7 @@ $programDir = Join-Path $env:LOCALAPPDATA "Programs\Arbeitszeit"
 $installFile = Join-Path $programDir "installation.json"
 $legacyTaskNames = @("Arbeitszeit-Erfassung", "Arbeitszeit-Anzeige")
 $dataFiles = @(
-    "Arbeitszeiten.csv", "Arbeitszeit_Taetigkeiten.csv", "taetigkeiten.json", "settings.json",
+    "Arbeitszeiten.csv", "Arbeitszeit_Taetigkeiten.csv", "taetigkeiten.json", "todos.json", "settings.json",
     "state.json", "state.json.bak", "control.json", "notification.json", "notification-state.json"
 )
 $legacyProgramFiles = @(

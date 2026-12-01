@@ -142,9 +142,15 @@ try {
 
     $config = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "Programs\Arbeitszeit\installation.json") -Raw | ConvertFrom-Json
     $previousExe = $config.Executable
+    $todoPath = Join-Path $fixtureDir "todos.json"
+    '{"lists":[],"items":[]}' | Set-Content -LiteralPath $todoPath -Encoding UTF8
+    $todoHash = (Get-FileHash -LiteralPath $todoPath).Hash
     [IO.File]::AppendAllText((Join-Path $packageDir "arbeitszeit.exe"), "Test einer abweichenden Paketversion")
     Invoke-TestSetup
     Assert-Installation $fixtureDir
+    $upgradeBackup = Get-ChildItem -LiteralPath $backupRoot -Directory | Sort-Object CreationTime -Descending | Select-Object -First 1
+    Assert-Test ((Get-FileHash -LiteralPath (Join-Path $upgradeBackup.FullName "todos.json")).Hash -eq $todoHash) "To-dos fehlen in der Datensicherung."
+    Assert-Test ((Get-FileHash -LiteralPath $todoPath).Hash -eq $todoHash) "To-dos wurden beim Update geaendert."
     Assert-Test (-not (Test-Path -LiteralPath $previousExe)) "Die ersetzte Rust-Version ist noch installiert."
     Write-Host "Erstinstallation, Deinstallation der Altversion, Rust-Upgrade und Wiederherstellung erfolgreich."
 }

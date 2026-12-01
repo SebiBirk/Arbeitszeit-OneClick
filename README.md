@@ -20,6 +20,7 @@ keinen Cloud-Dienst und kein Benutzerkonto.
 - manuelle Pausen und nachträgliche Tageskorrekturen mit genauen Von-bis-Zeiten
 - rückwirkende Bearbeitung vergangener Arbeitstage inklusive Start, Ende, Pausen und Notiz
 - Erfassung und Nachtragung von Tätigkeiten und Projektbuchungen für ein auswählbares Datum
+- Projekte und Aufgabenlisten mit To-dos, Fälligkeit und optionalen Windows-Erinnerungen
 - Tages-, Wochen- und Monatsstatistik
 - Monats- und Gesamtüberstundensaldo auf Basis der Wochenarbeitszeit
 - Export eines erweiterten Arbeitszeitberichts als HTML beziehungsweise PDF
@@ -102,6 +103,7 @@ Die wichtigsten Dateien im Installationsordner sind:
 | `Arbeitszeiten.csv` | tägliche Arbeitszeiten und Pausen |
 | `Arbeitszeit_Taetigkeiten.csv` | erfasste Tätigkeiten und Projektzeiten |
 | `taetigkeiten.json` | Tätigkeitsdaten für die Anzeige |
+| `todos.json` | Projekte, Aufgabenlisten, To-dos und Erinnerungen |
 | `settings.json` | persönliche Einstellungen |
 | `state.json` | aktueller Zustand des Trackers |
 

@@ -4,6 +4,7 @@ mod model;
 mod platform;
 mod report;
 mod store;
+mod todos;
 mod ui;
 
 #[cfg(test)]
@@ -87,6 +88,7 @@ fn track(store: &Store, once: bool, shares_legacy_directory: bool) -> Result<()>
     let stop_file = store.path().join("rust-tracker.stop");
     let mut last_error = String::new();
     let mut resuming = true;
+    let mut reminders = platform::ReminderNotifier::default();
     loop {
         if !once && stop_file.exists() {
             fs::remove_file(&stop_file)?;
@@ -97,6 +99,7 @@ fn track(store: &Store, once: bool, shares_legacy_directory: bool) -> Result<()>
             return result.map(|_| ());
         }
         resuming = false;
+        reminders.poll(store);
         let interval = match result {
             Ok(interval) => {
                 if error_file.exists() {
@@ -183,6 +186,7 @@ fn run() -> Result<()> {
         let _data = platform::data_lock()?;
         let days = store.days()?;
         let entries = store.entries()?;
+        store.todos()?;
         let settings = store.preferences()?;
         let now = Local::now().naive_local();
         let state = store.session(now, &settings)?;
@@ -212,6 +216,7 @@ fn run() -> Result<()> {
             "taetigkeiten.json",
             "state.json",
             "settings.json",
+            "todos.json",
         ]
         .iter()
         .any(|name| store.path().join(name).exists())

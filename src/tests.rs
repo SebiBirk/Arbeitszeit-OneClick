@@ -11,6 +11,86 @@ fn at(value: &str) -> NaiveDateTime {
 }
 
 #[test]
+fn todo_reminders_only_include_pending_items_and_can_be_rescheduled() {
+    use crate::todos::{ListKind, Todos};
+    let mut tasks = Todos::default();
+    let list = tasks.edit_list(None, "Ablage", ListKind::Project).unwrap();
+    assert!(tasks.edit_list(None, "ablage", ListKind::Project).is_err());
+    let other = tasks.edit_list(None, "Ablage", ListKind::TaskList).unwrap();
+    let now = at("2026-12-01T10:00:00");
+    for (title, offset, remind) in [
+        ("Jetzt", 0, true),
+        ("Später", 60, true),
+        ("Leise", -60, false),
+        ("Erledigt", -60, true),
+    ] {
+        tasks
+            .edit_todo(
+                None,
+                list,
+                title,
+                Some(now + Duration::seconds(offset)),
+                remind,
+            )
+            .unwrap();
+    }
+    tasks.items[3].done = true;
+    assert_eq!(
+        tasks
+            .due_reminders(now)
+            .iter()
+            .map(|todo| todo.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Jetzt"]
+    );
+    assert!(tasks.remove_list(list).is_err());
+    assert!(
+        tasks
+            .edit_todo(None, list, "Ohne Datum", None, true)
+            .is_err()
+    );
+    tasks.items[0].reminded = true;
+    let id = tasks.items[0].id;
+    tasks
+        .edit_todo(Some(id), other, "Nur umbenannt", Some(now), true)
+        .unwrap();
+    assert!(tasks.due_reminders(now).is_empty());
+    tasks
+        .edit_todo(
+            Some(id),
+            other,
+            "Neu geplant",
+            Some(now - Duration::minutes(1)),
+            true,
+        )
+        .unwrap();
+    assert_eq!(tasks.due_reminders(now)[0].title, "Neu geplant");
+}
+
+#[test]
+fn todo_lists_survive_reopening_and_portable_import() {
+    let source = tempfile::tempdir().unwrap();
+    let store = Store::new(source.path().to_owned()).unwrap();
+    let mut tasks = store.todos().unwrap();
+    assert!(tasks.lists.is_empty());
+    let list = tasks
+        .edit_list(None, "Frühschicht", crate::todos::ListKind::TaskList)
+        .unwrap();
+    tasks
+        .edit_todo(None, list, "Übergabe prüfen", None, false)
+        .unwrap();
+    tasks.items[0].done = true;
+    store.save_todos(&tasks).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let restored = Store::new(target.path().to_owned()).unwrap();
+    assert_eq!(restored.bootstrap(store.path()).unwrap(), 1);
+    let tasks = restored.todos().unwrap();
+    assert_eq!(tasks.lists[0].name, "Frühschicht");
+    assert_eq!(tasks.items[0].title, "Übergabe prüfen");
+    assert!(tasks.items[0].done);
+}
+
+#[test]
 fn report_compacts_legacy_pause_fragments_and_marks_incomplete_records() {
     let day = model::date("09.11.2026").unwrap();
     let history = std::collections::BTreeMap::from([(day, [

@@ -111,6 +111,7 @@ enum Page {
     Today,
     History,
     Projects,
+    Todos,
     Settings,
 }
 
@@ -144,6 +145,7 @@ struct DayForm {
 
 enum TrayAction {
     Open,
+    OpenTodos,
     Quit,
     StopTracking,
 }
@@ -155,6 +157,7 @@ struct App {
     state: Session,
     history: BTreeMap<NaiveDate, Row>,
     entries: Vec<Entry>,
+    todos: todos::TodoPanel,
     page: Page,
     activity: ActivityForm,
     activity_editor: bool,
@@ -208,9 +211,10 @@ fn signed_hours(seconds: i64) -> String {
 fn setup_tray(ctx: &egui::Context) -> Result<(TrayIcon, mpsc::Receiver<TrayAction>)> {
     let menu = Menu::new();
     let open = MenuItem::new("Arbeitszeit öffnen", true, None);
+    let tasks = MenuItem::new("Aufgaben öffnen", true, None);
     let close = MenuItem::new("Anzeige beenden", true, None);
     let stop = MenuItem::new("Erfassung und Anzeige beenden", true, None);
-    menu.append_items(&[&open, &close, &stop])?;
+    menu.append_items(&[&open, &tasks, &close, &stop])?;
     let tray = TrayIconBuilder::new()
         .with_tooltip("Arbeitszeit")
         .with_menu(Box::new(menu))
@@ -234,12 +238,15 @@ fn setup_tray(ctx: &egui::Context) -> Result<(TrayIcon, mpsc::Receiver<TrayActio
         }
     }));
     let open_id = open.id().clone();
+    let tasks_id = tasks.id().clone();
     let close_id = close.id().clone();
     let stop_id = stop.id().clone();
     let menu_ctx = ctx.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let action = if event.id == open_id {
             Some(TrayAction::Open)
+        } else if event.id == tasks_id {
+            Some(TrayAction::OpenTodos)
         } else if event.id == close_id {
             Some(TrayAction::Quit)
         } else if event.id == stop_id {
@@ -291,6 +298,7 @@ pub fn launch(
                 state,
                 history: BTreeMap::new(),
                 entries: Vec::new(),
+                todos: todos::TodoPanel::default(),
                 page: Page::Today,
                 activity: ActivityForm::default(),
                 activity_editor: false,
@@ -684,6 +692,7 @@ impl App {
                     (Page::Today, "Übersicht", 0),
                     (Page::History, "Historie", 1),
                     (Page::Projects, "Tätigkeiten", 2),
+                    (Page::Todos, "Aufgaben", 4),
                     (Page::Settings, "Einstellungen", 3),
                 ] {
                     let rect = ui
@@ -693,6 +702,9 @@ impl App {
                             self.draft = self.settings.clone();
                         }
                         self.page = page;
+                        if page == Page::Todos {
+                            self.todos.refresh(&self.store);
+                        }
                         self.message = None;
                     }
                     let active = self.page == page;
@@ -1609,7 +1621,11 @@ impl eframe::App for App {
             .collect();
         for action in tray_actions {
             match action {
-                TrayAction::Open => {
+                TrayAction::Open | TrayAction::OpenTodos => {
+                    if matches!(action, TrayAction::OpenTodos) {
+                        self.page = Page::Todos;
+                        self.todos.refresh(&self.store);
+                    }
                     self.shown = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1644,6 +1660,9 @@ impl eframe::App for App {
         let refresh_interval = std::time::Duration::from_secs(if self.shown { 1 } else { 5 });
         if self.last_refresh.elapsed() >= refresh_interval {
             self.refresh();
+            if self.page == Page::Todos {
+                self.todos.refresh(&self.store);
+            }
         }
         if self.settings.notify_target_reached
             && self
@@ -1665,6 +1684,7 @@ impl eframe::App for App {
         CentralPanel::show(self, ctx, paint);
 
         self.activity_dialog(ctx);
+        self.todos.dialog(ctx, paint, &self.store);
         self.day_dialog(ctx);
         if let Some(path) = &self.snapshot {
             if self.snapshot_frame < 4 {
@@ -1721,6 +1741,7 @@ impl CentralPanel {
                         Page::Today => "overview",
                         Page::History => "history",
                         Page::Projects => "projects",
+                        Page::Todos => "todos",
                         Page::Settings => "settings",
                     })
                     .auto_shrink([false, false])
@@ -1747,6 +1768,15 @@ impl CentralPanel {
                             Page::Today => app.dashboard(ui),
                             Page::History => app.history_page(ui),
                             Page::Projects => app.projects_page(ui),
+                            Page::Todos => {
+                                app.heading(
+                                    ui,
+                                    "Aufgaben",
+                                    "To-dos für Projekte und Aufgabenlisten",
+                                    false,
+                                );
+                                app.todos.show(ui, paint, &app.store);
+                            }
                             Page::Settings => app.settings_page(ui),
                         }
                     });
@@ -1792,6 +1822,22 @@ fn nav_icon(painter: &egui::Painter, icon: u8, center: Pos2, color: Color32) {
                     stroke,
                 );
             }
+        }
+        4 => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, Vec2::splat(11.0)),
+                2.0,
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-3.0, 0.0), center + Vec2::new(-0.5, 2.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-0.5, 2.0), center + Vec2::new(3.0, -2.0)],
+                stroke,
+            );
         }
         _ => {
             painter.circle_stroke(center, 6.0, stroke);
@@ -1955,3 +2001,4 @@ fn setting_number<T: egui::emath::Numeric>(
         });
     });
 }
+mod todos;

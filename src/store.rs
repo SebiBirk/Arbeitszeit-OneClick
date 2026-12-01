@@ -2,6 +2,7 @@ use crate::model::{
     Entry, Pause, Preferences, Session, clock, comma, date, decimal, duration, duration_seconds,
     pause_column, time,
 };
+use crate::todos::Todos;
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -20,6 +21,7 @@ const ACTIVITIES: &str = "Arbeitszeit_Taetigkeiten.csv";
 const ENTRIES: &str = "taetigkeiten.json";
 const SETTINGS: &str = "settings.json";
 const STATE: &str = "state.json";
+const TODOS: &str = "todos.json";
 const ENTRY_COLUMNS: [&str; 6] = [
     "Id",
     "Datum",
@@ -166,7 +168,7 @@ impl Store {
     }
 
     pub fn bootstrap(&self, source: &Path) -> Result<usize> {
-        if [DAYS, ACTIVITIES, ENTRIES, SETTINGS, STATE]
+        if [DAYS, ACTIVITIES, ENTRIES, SETTINGS, STATE, TODOS]
             .iter()
             .any(|name| self.dir.join(name).exists())
         {
@@ -181,11 +183,12 @@ impl Store {
         Table::read(&source.join(ACTIVITIES))?;
         read_json::<Preferences>(&source.join(SETTINGS))?;
         read_json::<Session>(&source.join(STATE))?;
+        read_json::<Todos>(&source.join(TODOS))?;
         read_json::<Vec<Entry>>(&source.join(ENTRIES)).or_else(|_| {
             read_json::<Entry>(&source.join(ENTRIES)).map(|entry| entry.map(|entry| vec![entry]))
         })?;
         let mut files = Vec::new();
-        for name in [DAYS, ACTIVITIES, ENTRIES, SETTINGS, STATE] {
+        for name in [DAYS, ACTIVITIES, ENTRIES, SETTINGS, STATE, TODOS] {
             match fs::read(source.join(name)) {
                 Ok(bytes) => files.push((name, bytes)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -200,6 +203,14 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn todos(&self) -> Result<Todos> {
+        Ok(read_json(&self.dir.join(TODOS))?.unwrap_or_default())
+    }
+
+    pub fn save_todos(&self, todos: &Todos) -> Result<()> {
+        write_json(&self.dir.join(TODOS), todos)
     }
 
     pub fn preferences(&self) -> Result<Preferences> {
