@@ -13,6 +13,7 @@ $taskNames = @("ArbeitszeitTest-Erfassung-$id", "ArbeitszeitTest-Anzeige-$id")
 $packageDir = Join-Path $root "OneClick Paket"
 $fixtureDir = Join-Path $root "Bisherige Installation"
 $legacyScripts = Join-Path $root "Alter Programmordner"
+$oldDefault = Join-Path $root "Nicht registrierter Altordner"
 $installerPath = Join-Path $packageDir "Install-Arbeitszeit-Rust.ps1"
 $taskDirectory = "\"
 
@@ -69,6 +70,7 @@ try {
     Expand-Archive -LiteralPath $Package -DestinationPath $packageDir
     $installer = [IO.File]::ReadAllText($installerPath)
     $installer = $installer.Replace('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', $testKey).
+        Replace('C:\Arbeitszeit', $oldDefault).
         Replace("Arbeitszeit-Erfassung", $taskNames[0]).Replace("Arbeitszeit-Anzeige", $taskNames[1])
     [IO.File]::WriteAllText($installerPath, $installer, [Text.UTF8Encoding]::new($true))
     New-Item -Path $testKey -Force | Out-Null
@@ -77,6 +79,9 @@ try {
     $fresh = Join-Path $root "Neuer Datenordner"
     Invoke-TestSetup -Folder $fresh
     Assert-Installation $fresh
+    New-Item -ItemType Directory -Path $oldDefault | Out-Null
+    Set-Content -LiteralPath (Join-Path $oldDefault "ArbeitszeitAnzeige.hta") -Value "Alte Anzeige"
+    Set-Content -LiteralPath (Join-Path $legacyScripts "Eigene Notiz.txt") -Value "Erhalten"
 
     $dailyFile = Join-Path $fixtureDir "Arbeitszeiten.csv"
     $entryFile = Join-Path $fixtureDir "Arbeitszeit_Taetigkeiten.csv"
@@ -99,25 +104,34 @@ try {
     }
 
     Set-TestProfile "Fehlerfall"
-    $env:APPDATA = Join-Path $root "Blockierter Pfad"
-    [IO.File]::WriteAllText($env:APPDATA, "Verknuepfung kann hier nicht angelegt werden")
     $beforeFailure = Get-ItemPropertyValue -LiteralPath $testKey -Name "ArbeitszeitOneClick"
-    Invoke-TestSetup -ExpectFailure
+    $lockedApp = [IO.File]::Open((Join-Path $legacyScripts "ArbeitszeitAnzeige.ps1"), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try { Invoke-TestSetup -ExpectFailure }
+    finally { $lockedApp.Dispose() }
     Assert-Test ((Get-ItemPropertyValue -LiteralPath $testKey -Name "ArbeitszeitOneClick") -eq $beforeFailure) "Der vorherige Autostart wurde nach einem Fehler nicht wiederhergestellt."
     foreach ($name in $taskNames) {
         $task = Get-ScheduledTask -TaskName $name -TaskPath $taskDirectory
         Assert-Test $task.Settings.Enabled "Eine bisherige Aufgabe wurde nach einem fehlgeschlagenen Setup nicht wieder aktiviert."
     }
+    Assert-Test (Test-Path -LiteralPath (Join-Path $legacyScripts "Arbeitszeit.ps1")) "Eine bereits entfernte Programmdatei wurde nicht wiederhergestellt."
 
     Set-TestProfile "Upgrade"
     Invoke-TestSetup
     Assert-Installation $fixtureDir
     foreach ($name in $taskNames) {
-        $task = Get-ScheduledTask -TaskName $name -TaskPath $taskDirectory
-        Assert-Test (-not $task.Settings.Enabled) "Eine bisherige Aufgabe ist noch aktiviert."
+        $task = Get-ScheduledTask -TaskName $name -TaskPath $taskDirectory -ErrorAction SilentlyContinue
+        Assert-Test (-not $task) "Eine bisherige Aufgabe ist noch registriert."
     }
     $backupRoot = Join-Path $env:LOCALAPPDATA "Arbeitszeit-Backups"
     $backup = Get-ChildItem -LiteralPath $backupRoot -Directory | Select-Object -First 1
+    foreach ($name in $taskNames) {
+        Assert-Test (Test-Path -LiteralPath (Join-Path $backup.FullName ("Aufgaben\" + $name + ".xml"))) "Definition einer alten Aufgabe wurde nicht gesichert."
+    }
+    foreach ($name in @("Arbeitszeit.ps1", "ArbeitszeitAnzeige.ps1")) {
+        Assert-Test (-not (Test-Path -LiteralPath (Join-Path $legacyScripts $name))) "Eine alte Programmdatei ist noch installiert."
+    }
+    Assert-Test (-not (Test-Path -LiteralPath (Join-Path $oldDefault "ArbeitszeitAnzeige.hta"))) "Die nicht registrierte Altinstallation wurde nicht entfernt."
+    Assert-Test (Test-Path -LiteralPath (Join-Path $legacyScripts "Eigene Notiz.txt")) "Eine fremde Datei im alten Ordner wurde entfernt."
     $backupFiles = @("Arbeitszeiten.csv", "Arbeitszeit_Taetigkeiten.csv" | ForEach-Object { Join-Path $backup.FullName $_ })
     $backupHashes = @(Get-FileHash -LiteralPath $backupFiles | Select-Object -ExpandProperty Hash)
     Assert-Test (-not (Compare-Object $fixtureHashes $backupHashes)) "Die Datensicherung stimmt nicht mit den Altdateien ueberein."
@@ -126,9 +140,13 @@ try {
     $activity = Import-Csv -LiteralPath $entryFile -Delimiter ";" | Where-Object Id -eq "123"
     Assert-Test ($activity.Stunden -eq "1,25" -and $activity.Beschreibung -eq [string]([char]0xFC)) "Alter Taetigkeitseintrag oder Zeichensatz stimmen nicht."
 
+    $config = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "Programs\Arbeitszeit\installation.json") -Raw | ConvertFrom-Json
+    $previousExe = $config.Executable
+    [IO.File]::AppendAllText((Join-Path $packageDir "arbeitszeit.exe"), "Test einer abweichenden Paketversion")
     Invoke-TestSetup
     Assert-Installation $fixtureDir
-    Write-Host "Erstinstallation, Upgrade, erneutes Setup und Wiederherstellung erfolgreich."
+    Assert-Test (-not (Test-Path -LiteralPath $previousExe)) "Die ersetzte Rust-Version ist noch installiert."
+    Write-Host "Erstinstallation, Deinstallation der Altversion, Rust-Upgrade und Wiederherstellung erfolgreich."
 }
 finally {
     $env:LOCALAPPDATA = $currentLocal

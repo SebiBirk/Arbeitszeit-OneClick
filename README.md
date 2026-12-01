@@ -47,8 +47,10 @@ Datenbestand mit mehr Tageszeilen. CSV-Dateien, Tätigkeiten und Einstellungen
 werden vor dem ersten Start der neuen Version gesichert.
 
 Das Setup legt Programmdateien unter `%LOCALAPPDATA%\Programs\Arbeitszeit` ab,
-aktualisiert die Verknüpfungen, deaktiviert die alten PowerShell-Aufgaben und
-startet die neue Anzeige im Infobereich. Beim nächsten Login startet sie für
+aktualisiert die Verknüpfungen und startet die neue Anzeige im Infobereich.
+Anschließend entfernt es die alten Aufgaben und Programmdateien. Es hält die
+entfernten Dateien und Aufgabendefinitionen in der Sicherung vor.
+Beim nächsten Login startet die Anzeige für
 den aktuellen Windows-Benutzer automatisch.
 
 ## Bedienung

@@ -14,6 +14,12 @@ $dataFiles = @(
     "Arbeitszeiten.csv", "Arbeitszeit_Taetigkeiten.csv", "taetigkeiten.json", "settings.json",
     "state.json", "state.json.bak", "control.json", "notification.json", "notification-state.json"
 )
+$legacyProgramFiles = @(
+    "ArbeitszeitTracker.exe", "ArbeitszeitAnzeige.exe", "Arbeitszeit.ps1", "ArbeitszeitAnzeige.ps1",
+    "ArbeitszeitAnzeige.hta", "ArbeitszeitSettings.ps1", "ArbeitszeitTrackerHost.cs", "ArbeitszeitAnzeigeHost.cs",
+    "Install-Arbeitszeit.ps1", "Install-ArbeitszeitTask.ps1", "Install-Arbeitszeit-OneClick.ps1",
+    "Arbeitszeit-Setup.cmd", "Start-Arbeitszeit.vbs", "Start-ArbeitszeitAnzeige.vbs", "Arbeitszeit.ico"
+)
 
 function Get-AbsoluteDirectory {
     param([string]$Path)
@@ -22,7 +28,7 @@ function Get-AbsoluteDirectory {
     }
 }
 
-function Get-LegacyTaskDirectory {
+function Get-LegacyTaskLocation {
     param($Task)
 
     foreach ($action in $Task.Actions) {
@@ -32,12 +38,13 @@ function Get-LegacyTaskDirectory {
             [IO.Path]::GetFileName($execute) -in @("ArbeitszeitTracker.exe", "ArbeitszeitAnzeige.exe")
         $script = [regex]::Match($arguments, '(?i)(?:"(?<script>[A-Z]:\\[^"]*\\Arbeitszeit(?:Anzeige)?\.(?:ps1|hta))"|(?<script>[A-Z]:\\[^\s]*\\Arbeitszeit(?:Anzeige)?\.(?:ps1|hta))(?:\s|$))')
         if ($directHost -or $script.Success) {
-            $baseArg = [regex]::Match($arguments, '(?i)(?:^|\s)-BaseDir\s+(?:"(?<dir>[^"]+)"|(?<dir>\S+))')
-            if ($baseArg.Success) {
-                return Get-AbsoluteDirectory $baseArg.Groups["dir"].Value
-            }
             $executable = if ($directHost) { $execute } else { $script.Groups["script"].Value }
-            return Get-AbsoluteDirectory ([IO.Path]::GetDirectoryName($executable))
+            $appDirectory = Get-AbsoluteDirectory ([IO.Path]::GetDirectoryName($executable))
+            $baseArg = [regex]::Match($arguments, '(?i)(?:^|\s)-BaseDir\s+(?:"(?<dir>[^"]+)"|(?<dir>\S+))')
+            return [PSCustomObject]@{
+                Directory = if ($baseArg.Success) { Get-AbsoluteDirectory $baseArg.Groups["dir"].Value } else { $appDirectory }
+                ProgramDirectory = $appDirectory
+            }
         }
     }
 }
@@ -51,16 +58,55 @@ function Get-LegacyTasks {
             if ($owner -notin @($account.Name, $account.User.Value, $env:USERNAME)) {
                 continue
             }
-            $folder = Get-LegacyTaskDirectory $task
-            if ($folder) {
+            $location = Get-LegacyTaskLocation $task
+            if ($location) {
                 [PSCustomObject]@{
                     Name = $task.TaskName
                     Path = $task.TaskPath
-                    Directory = $folder
+                    Directory = $location.Directory
+                    ProgramDirectory = $location.ProgramDirectory
                     Enabled = [bool]$task.Settings.Enabled
                     Running = ($task.State -eq "Running")
+                    Xml = Export-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath
                 }
             }
+        }
+    }
+}
+
+function Get-LegacyProgramDirectories {
+    param([string]$Selected, [object[]]$Legacy)
+
+    $known = @((Join-Path $env:LOCALAPPDATA "Arbeitszeit"), "C:\Arbeitszeit")
+    $hostNames = @("ArbeitszeitTracker.exe", "ArbeitszeitAnzeige.exe")
+    $candidates = @($known) + @($Legacy.ProgramDirectory)
+    if ($hostNames | Where-Object { Test-Path -LiteralPath (Join-Path $Selected $_) -PathType Leaf }) {
+        $candidates += $Selected
+    }
+
+    foreach ($directory in ($candidates | Where-Object { $_ } | Sort-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $directory -PathType Container) -or
+            (Test-Path -LiteralPath (Join-Path $directory ".git"))) {
+            continue
+        }
+        if ($directory -in $Legacy.ProgramDirectory -or ($legacyProgramFiles | Where-Object {
+            $_ -ne "Arbeitszeit.ico" -and (Test-Path -LiteralPath (Join-Path $directory $_) -PathType Leaf)
+        } | Select-Object -First 1)) {
+            $directory
+        }
+    }
+}
+
+function Get-ProgramFileArchive {
+    param([string]$Directory, [string[]]$Names, [string]$Archive)
+
+    foreach ($name in $Names) {
+        if ($Directory -eq $PSScriptRoot -and $name -in @("Arbeitszeit-Setup.cmd", "Arbeitszeit.ico")) {
+            continue
+        }
+        $source = Join-Path $Directory $name
+        if (Test-Path -LiteralPath $source -PathType Leaf) {
+            [PSCustomObject]@{ Source = $source; Backup = (Join-Path $Archive $name) }
         }
     }
 }
@@ -222,6 +268,8 @@ function Get-LaunchArguments {
 $setupLock = New-Object Threading.Mutex($false, "ArbeitszeitOneClickSetup")
 $locked = $false
 $disabledTasks = @()
+$removedTasks = @()
+$archivedFiles = @()
 $shortcuts = [ordered]@{}
 $registryChanged = $false
 $restartPrevious = $false
@@ -256,13 +304,14 @@ try {
     if (Test-Path -LiteralPath $installFile) {
         $previous = Get-Content -LiteralPath $installFile -Raw | ConvertFrom-Json
         $previousExecutable = [IO.Path]::GetFullPath([string]$previous.Executable)
-        if (-not $previousExecutable.StartsWith($programDir + '\', [StringComparison]::OrdinalIgnoreCase) -or
-            [IO.Path]::GetFileName($previousExecutable) -ne "arbeitszeit.exe") {
+        $managedPath = '^' + [regex]::Escape($programDir) + '\\app-[0-9a-f]{16}\\arbeitszeit\.exe$'
+        if ($previousExecutable -notmatch $managedPath) {
             throw "Der bisherige Programmpfad ist ungueltig."
         }
     }
     $legacy = @(Get-LegacyTasks)
     $selectedDir = Resolve-DataDirectory -Previous $previous -Legacy $legacy
+    $legacyFolders = @(Get-LegacyProgramDirectories -Selected $selectedDir -Legacy $legacy)
     $null = New-Item -ItemType Directory -Path $selectedDir -Force
     $probe = Join-Path $selectedDir (".setup-" + [guid]::NewGuid().ToString("N") + ".tmp")
     try { [IO.File]::WriteAllText($probe, "") }
@@ -283,16 +332,18 @@ try {
     }
     $restartPrevious = $previous -and (Get-Process -Name "arbeitszeit" -ErrorAction SilentlyContinue |
         Where-Object Path -eq $previousExecutable | Select-Object -First 1)
-    $legacyFolders = @($selectedDir) + @($legacy.Directory | Where-Object { $_ })
     Stop-AppProcesses -Executables @($previousExecutable, $executable) -LegacyFolders $legacyFolders
     Invoke-DataCheck -Executable $executable -Folder $selectedDir -CheckLegacy
 
     $existingFiles = @($dataFiles | ForEach-Object { Join-Path $selectedDir $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
-    if ($existingFiles.Count -gt 0) {
+    $previousRustDirectory = if ($previous -and $previousExecutable -ne $executable) { Split-Path -Parent $previousExecutable }
+    if ($existingFiles.Count -gt 0 -or $legacy.Count -gt 0 -or $legacyFolders.Count -gt 0 -or $previousRustDirectory) {
         $backupRoot = Join-Path $env:LOCALAPPDATA "Arbeitszeit-Backups"
         $backup = Join-Path $backupRoot ("Vor-OneClick-" + (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
         $null = New-Item -ItemType Directory -Path $backup -Force
-        Copy-Item -LiteralPath $existingFiles -Destination $backup
+        if ($existingFiles.Count -gt 0) {
+            Copy-Item -LiteralPath $existingFiles -Destination $backup
+        }
         Write-Host "Datensicherung: $backup"
     }
 
@@ -322,6 +373,43 @@ try {
     if ($launched.WaitForExit(1500)) {
         throw "Arbeitszeit konnte nicht gestartet werden. Falls die portable Arbeitszeit noch laeuft, bitte im Infobereich beenden und das Setup wiederholen."
     }
+
+    if ($legacy.Count -gt 0) {
+        $taskBackup = Join-Path $backup "Aufgaben"
+        $null = New-Item -ItemType Directory -Path $taskBackup -Force
+        foreach ($task in $legacy) {
+            Set-Content -LiteralPath (Join-Path $taskBackup ($task.Name + ".xml")) -Value $task.Xml -Encoding Unicode
+            $removedTasks += $task
+            Unregister-ScheduledTask -TaskName $task.Name -TaskPath $task.Path -Confirm:$false
+        }
+    }
+
+    $archivePlan = @()
+    for ($index = 0; $index -lt $legacyFolders.Count; $index++) {
+        $archiveFolder = Join-Path $backup ("PowerShell-" + ($index + 1))
+        $folder = $legacyFolders[$index]
+        $names = $legacyProgramFiles
+        $readme = Join-Path $folder "README.md"
+        if ((Test-Path -LiteralPath $readme -PathType Leaf) -and
+            (Get-Content -LiteralPath $readme -TotalCount 1) -eq "# Arbeitszeit OneClick") {
+            $names += "README.md"
+        }
+        $archivePlan += @(Get-ProgramFileArchive -Directory $folder -Names $names -Archive $archiveFolder)
+    }
+    if ($previousRustDirectory) {
+        $archiveFolder = Join-Path $backup "Vorgaenger-Rust"
+        $archivePlan += @(Get-ProgramFileArchive -Directory $previousRustDirectory -Names @("arbeitszeit.exe", "Arbeitszeit.ico") -Archive $archiveFolder)
+    }
+    if ($archivePlan.Count -gt 0) {
+        $archivePlan | Export-Csv -LiteralPath (Join-Path $backup "Programmdateien.csv") -Delimiter ";" -Encoding UTF8 -NoTypeInformation
+        foreach ($file in $archivePlan) {
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $file.Backup) -Force
+            Copy-Item -LiteralPath $file.Source -Destination $file.Backup
+            $archivedFiles += $file
+            Remove-Item -LiteralPath $file.Source -Force
+        }
+    }
+
     $configurationTemp = Join-Path $programDir ("installation-" + [guid]::NewGuid().ToString("N") + ".tmp")
     [PSCustomObject]@{ Executable = $executable; DataDir = $selectedDir } |
         ConvertTo-Json | Set-Content -LiteralPath $configurationTemp -Encoding UTF8
@@ -332,12 +420,23 @@ try {
         [IO.File]::Move($configurationTemp, $installFile)
     }
     Write-Host "Arbeitszeit ist installiert. Autostart und Infobereich sind aktiv."
+    if ($removedTasks.Count -gt 0 -or $archivedFiles.Count -gt 0) {
+        Write-Host "Die bisherige Arbeitszeit-Version wurde deinstalliert."
+    }
     Write-Host "Datenordner: $selectedDir"
 }
 catch {
     $failure = $_
     if ($launched) {
         try { Stop-AppProcesses -Executables @($executable) -LegacyFolders @() }
+        catch { Write-Warning $_.Exception.Message }
+    }
+    foreach ($file in $archivedFiles) {
+        try {
+            if (-not (Test-Path -LiteralPath $file.Source)) {
+                Copy-Item -LiteralPath $file.Backup -Destination $file.Source
+            }
+        }
         catch { Write-Warning $_.Exception.Message }
     }
     foreach ($item in $shortcuts.GetEnumerator()) {
@@ -355,6 +454,14 @@ catch {
         try {
             Set-RunValue $runName $oldRun
             Set-RunValue $previewRunName $oldPreviewRun
+        }
+        catch { Write-Warning $_.Exception.Message }
+    }
+    foreach ($task in $removedTasks) {
+        try {
+            if (-not (Get-ScheduledTask -TaskName $task.Name -TaskPath $task.Path -ErrorAction SilentlyContinue)) {
+                Register-ScheduledTask -TaskName $task.Name -TaskPath $task.Path -Xml $task.Xml | Out-Null
+            }
         }
         catch { Write-Warning $_.Exception.Message }
     }

@@ -2,7 +2,7 @@
 
 ## Installieren oder aktualisieren
 
-Das ZIP `Arbeitszeit-OneClick.zip` entpacken und `Arbeitszeit-Setup.cmd` starten. Ein Upgrade nutzt den bisherigen Datenordner und sichert die vorhandenen Dateien unter `%LOCALAPPDATA%\Arbeitszeit-Backups`. Das Setup deaktiviert die bisherigen PowerShell-Aufgaben, legt Verknüpfungen an und registriert den Autostart für den aktuellen Benutzer. Nach der Installation erscheint Arbeitszeit im Windows-Infobereich.
+Das ZIP `Arbeitszeit-OneClick.zip` entpacken und `Arbeitszeit-Setup.cmd` starten. Ein Upgrade nutzt den bisherigen Datenordner und sichert die vorhandenen Daten unter `%LOCALAPPDATA%\Arbeitszeit-Backups`. Das Setup aktualisiert die Verknüpfungen und registriert den Autostart für den aktuellen Benutzer. Nach dem Start der neuen Version entfernt es die Aufgaben und Programmdateien der bisherigen Installation. Die entfernten Dateien und Aufgabendefinitionen werden im Sicherungsordner archiviert. Nach der Installation erscheint Arbeitszeit im Windows-Infobereich.
 
 ## Portabel ausprobieren
 
