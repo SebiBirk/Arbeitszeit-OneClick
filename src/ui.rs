@@ -138,6 +138,7 @@ struct DayForm {
     pauses: Vec<PauseForm>,
     imported_remainders: BTreeMap<String, i64>,
     preserve_imported_total: bool,
+    review_pauses: bool,
     error: String,
 }
 
@@ -520,8 +521,12 @@ impl App {
         } else {
             Session::new(day.and_time(chrono::NaiveTime::MIN))
         };
-        let pauses = source
-            .pause_intervals
+        let review_pauses = crate::model::pauses_overlap(&source.pause_intervals)
+            || self.history.get(&day).is_some_and(|row| {
+                crate::model::parse_pause_text(day, field(row, "Pausen_Zeitraeume")).1
+            });
+        let merged_pauses = crate::model::merge_pause_ranges(&source.pause_intervals);
+        let pauses = merged_pauses
             .iter()
             .filter(|pause| pause.kind != "Imported")
             .filter_map(|pause| {
@@ -538,7 +543,7 @@ impl App {
             })
             .collect();
         let visible_pauses = Session {
-            pause_intervals: source.pause_intervals.clone(),
+            pause_intervals: merged_pauses,
             ..Session::default()
         }
         .pause_by_key();
@@ -557,7 +562,8 @@ impl App {
             note: source.note,
             pauses,
             imported_remainders,
-            preserve_imported_total: true,
+            preserve_imported_total: !review_pauses,
+            review_pauses,
             error: String::new(),
         });
     }
@@ -1549,6 +1555,9 @@ impl App {
                                 "Importierte Pausensumme ohne Uhrzeiten behalten",
                             );
                         }
+                        if form.review_pauses {
+                            ui.label(RichText::new("Historische Pausenzeiten prüfen. Beim Speichern wird die Nettozeit aus den bestätigten Zeiten berechnet.").color(paint.warning));
+                        }
                         if !form.error.is_empty() {
                             ui.label(RichText::new(&form.error).color(paint.warning));
                         }
@@ -1571,106 +1580,18 @@ impl App {
     }
 
     fn export_report(&self, start: NaiveDate, end: NaiveDate, title: &str) -> Result<()> {
-        use std::{fmt::Write as _, io::Write as _};
+        use std::io::Write as _;
         let reports = self.store.path().join("reports");
         fs::create_dir_all(&reports)?;
         let path = reports.join(format!("Arbeitszeit-{start}-{end}.html"));
-        let mut html = format!(
-            concat!(
-                "<!doctype html><html lang='de'><meta charset='utf-8'><title>{}</title>",
-                "<style>body{{font:16px system-ui;color:#19283b;margin:3rem}}table{{border-collapse:collapse;width:100%}}",
-                "td,th{{text-align:left;padding:.6rem;border-bottom:1px solid #cbd6e2}}",
-                "th{{background:#e8f4f3}}h1{{color:#006a54}}@media print{{button{{display:none}}tr{{break-inside:avoid}}}}</style>",
-                "<h1>Arbeitszeit · {}</h1><p>{} bis {}</p><button onclick='print()'>Drucken / als PDF speichern</button>",
-                "<h2>Arbeitstage</h2><table><thead><tr><th>Datum</th><th>Beginn</th><th>Ende</th>",
-                "<th>Pause</th><th>Netto</th><th>Pausenzeiten</th><th>Notiz</th></tr></thead><tbody>"
-            ),
-            escape(title),
-            escape(title),
-            start.format("%d.%m.%Y"),
-            end.format("%d.%m.%Y")
-        );
-        let mut total = 0;
-        let mut expected = 0;
-        for offset in 0..=(end - start).num_days() {
-            let day = start + Duration::days(offset);
-            if day.weekday().number_from_monday() <= 5 {
-                expected += (self.settings.week_target_hours * 720.0).round() as i64;
-            }
-            let live = date(&self.state.date) == Some(day);
-            let row = self.history.get(&day);
-            let has_activity = self
-                .entries
-                .iter()
-                .any(|entry| date(&entry.datum) == Some(day));
-            if !self.workday_exists(day) && !has_activity {
-                continue;
-            }
-            let net = self.net_for(day);
-            total += net;
-            let data = |name| row.map(|row| field(row, name)).unwrap_or_default();
-            let (start, end, pause, pause_text, note) = if live {
-                (
-                    &*self.state.start_time,
-                    &*self.state.end_time,
-                    duration(self.state.pause_total()),
-                    self.state.pause_text(),
-                    &*self.state.note,
-                )
-            } else {
-                (
-                    data("Start"),
-                    data("Ende"),
-                    data("Pause_Gesamt").to_owned(),
-                    data("Pausen_Zeitraeume").to_owned(),
-                    data("Notiz"),
-                )
-            };
-            let note = if start.is_empty() && has_activity {
-                "Arbeitszeit fehlt"
-            } else {
-                note
-            };
-            write!(
-                html,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                day.format("%d.%m.%Y"),
-                escape(start),
-                escape(end),
-                escape(&pause),
-                duration(net),
-                escape(&pause_text),
-                escape(note)
-            )?;
-        }
-        write!(
-            html,
-            concat!(
-                "</tbody></table><p><strong>Netto {}</strong> · Soll {} · Saldo {}</p>",
-                "<h2>Tätigkeiten</h2><table><thead><tr><th>Datum</th><th>Projekt</th><th>Tätigkeit</th><th>Stunden</th></tr></thead><tbody>"
-            ),
-            hours_text(total),
-            hours_text(expected),
-            signed_hours(total - expected)
-        )?;
-        let mut activity_hours = 0.0;
-        for entry in &self.entries {
-            if let Some(day) = date(&entry.datum).filter(|day| *day >= start && *day <= end) {
-                activity_hours += entry.stunden;
-                write!(
-                    html,
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    day.format("%d.%m.%Y"),
-                    escape(&entry.projekt),
-                    escape(&entry.beschreibung),
-                    comma(entry.stunden)
-                )?;
-            }
-        }
-        write!(
-            html,
-            "</tbody></table><p><strong>Gebucht {} h</strong></p></html>",
-            comma(activity_hours)
+        let html = crate::report::render(
+            start,
+            end,
+            title,
+            self.settings.week_target_hours,
+            &self.history,
+            &self.state,
+            &self.entries,
         )?;
         atomic_write(&path, |file| Ok(file.write_all(html.as_bytes())?))?;
         platform::open_in_windows(&path)
@@ -2033,13 +1954,4 @@ fn setting_number<T: egui::emath::Numeric>(
             ui.add(egui::DragValue::new(value).range(range).suffix(unit));
         });
     });
-}
-
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }

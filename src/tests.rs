@@ -10,6 +10,54 @@ fn at(value: &str) -> NaiveDateTime {
     model::timestamp(value).unwrap()
 }
 
+#[test]
+fn report_compacts_legacy_pause_fragments_and_marks_incomplete_records() {
+    let day = model::date("09.11.2026").unwrap();
+    let history = std::collections::BTreeMap::from([(day, [
+        ("Start", "06:20:06"), ("Ende", "16:01:28"), ("Netto", "07:46:18"), ("Pause_Gesamt", "01:55:09"),
+        ("Pausen_Zeitraeume", "11:50-11:55 (Manuell); 11:55-11:55 (Mittag); 11:55-11:55 (Manuell); 11:55-11:56 (Manuell); 11:56-11:57 (Manuell); 11:55-11:57 (Mittag)"),
+    ].into_iter().map(|(key,value)| (key.to_owned(),value.to_owned())).collect())]);
+    let html = crate::report::render(
+        day,
+        day.succ_opt().unwrap(),
+        "November",
+        40.0,
+        &history,
+        &model::Session::default(),
+        &[],
+    )
+    .unwrap();
+    assert!(html.contains("11:50:00–11:57:00 (Manuell)"));
+    assert!(html.contains("11:55:00–11:57:00 (Mittag)"));
+    assert!(!html.contains("11:55:00–11:55:00"));
+    assert!(html.contains("Pausenangaben prüfen"));
+    assert!(html.contains("01:55:09"));
+    assert!(html.contains("07:46:18"));
+    assert!(html.contains("1 Werktag ohne erfasste Arbeitszeit"));
+    assert!(html.contains("Kalendersoll 16,00 h"));
+}
+
+#[test]
+fn automatic_pause_does_not_count_a_manual_pause_again() {
+    let mut state = model::Session::new(at("2026-11-09T12:05:00"));
+    state.add_pause(
+        "Manual",
+        "Manuell",
+        at("2026-11-09T11:55:00"),
+        at("2026-11-09T12:05:00"),
+    );
+    state.add_pause(
+        "Noon",
+        "Mittag",
+        at("2026-11-09T11:58:00"),
+        at("2026-11-09T12:07:00"),
+    );
+    assert_eq!(state.pause_by_key()["Manual"], 600);
+    assert_eq!(state.pause_by_key()["Noon"], 120);
+    assert_eq!(state.pause_total(), 720);
+    assert!(!model::pauses_overlap(&state.pause_intervals));
+}
+
 fn running_last(last: NaiveDateTime) -> model::Session {
     model::Session {
         start_time: "23:00:00".into(),
@@ -174,8 +222,13 @@ fn locked_csv_retains_pending_day_until_next_run() {
     track_once(&store, true).unwrap();
     track_once(&store, true).unwrap();
     let past = store.days().unwrap();
-    assert_eq!(past.rows.len(), 1);
-    assert_eq!(field(&past.rows[0], "Netto"), "00:59:58");
+    let restored: Vec<_> = past
+        .rows
+        .iter()
+        .filter(|row| field(row, "Datum") == "2026-08-27")
+        .collect();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(field(restored[0], "Netto"), "00:59:58");
     assert!(
         store
             .session(now, &store.preferences().unwrap())

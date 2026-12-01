@@ -2,6 +2,7 @@
 
 mod model;
 mod platform;
+mod report;
 mod store;
 mod ui;
 

@@ -186,6 +186,67 @@ impl Pause {
     }
 }
 
+pub fn parse_pause_text(day: NaiveDate, text: &str) -> (Vec<Pause>, bool) {
+    let mut pauses = Vec::new();
+    let mut rounded = 0;
+    for part in text.split(';') {
+        let part = part.trim();
+        let (range, label) = part.split_once(" (").unwrap_or((part, "Pause"));
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (time(start), time(end)) else {
+            continue;
+        };
+        if start < end {
+            let label = label.trim_end_matches(')');
+            pauses.push(Pause::new(
+                label,
+                label,
+                day.and_time(start),
+                day.and_time(end),
+            ));
+        } else if start == end {
+            rounded += 1;
+        }
+    }
+    (pauses, rounded > 1)
+}
+
+pub fn merge_pause_ranges(pauses: &[Pause]) -> Vec<Pause> {
+    let mut ordered: Vec<_> = pauses
+        .iter()
+        .filter_map(|pause| {
+            let (start, end) = pause.bounds()?;
+            (start < end).then_some((pause, start, end))
+        })
+        .collect();
+    ordered.sort_by_key(|(pause, start, _)| (&pause.key, &pause.label, *start));
+    let mut merged: Vec<Pause> = Vec::new();
+    for (pause, start, end) in ordered {
+        if let Some(last) = merged.last_mut()
+            && last.key == pause.key
+            && last.label == pause.label
+            && let Some((_, last_end)) = last.bounds()
+            && start <= last_end
+        {
+            if end > last_end {
+                last.end = stamp(end);
+            }
+        } else {
+            merged.push(pause.clone());
+        }
+    }
+    merged.sort_by_key(|pause| pause.bounds().unwrap().0);
+    merged
+}
+
+pub fn pauses_overlap(pauses: &[Pause]) -> bool {
+    let mut intervals: Vec<_> = pauses.iter().filter_map(Pause::bounds).collect();
+    intervals.sort_unstable();
+    intervals.windows(2).any(|pair| pair[0].1 > pair[1].0)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Session {
@@ -222,6 +283,27 @@ impl Session {
         if from >= to {
             return;
         }
+        let mut covered: Vec<_> = self
+            .pause_intervals
+            .iter()
+            .filter_map(Pause::bounds)
+            .filter(|(start, end)| *start < to && *end > from)
+            .collect();
+        covered.sort_unstable();
+        let mut cursor = from;
+        for (start, end) in covered {
+            if cursor < start {
+                self.record_pause(key, label, cursor, start);
+            }
+            cursor = cursor.max(end);
+            if cursor >= to {
+                return;
+            }
+        }
+        self.record_pause(key, label, cursor, to);
+    }
+
+    fn record_pause(&mut self, key: &str, label: &str, from: NaiveDateTime, to: NaiveDateTime) {
         let seconds = (to - from).num_milliseconds() as f64 / 1000.0;
         if key == "Manual" {
             self.manual_pause_seconds += seconds;
