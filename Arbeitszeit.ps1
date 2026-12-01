@@ -290,6 +290,7 @@ function New-DayState {
         Note                     = ""
         LastControlId            = ""
         LastTimestamp            = $Now.ToString("o")
+        PendingDays              = @()
     }
 }
 
@@ -323,6 +324,7 @@ function Ensure-StateProperties {
     $State = Ensure-Property -Object $State -Name "StartCandidateAt" -Value ""
     $State = Ensure-Property -Object $State -Name "Note" -Value ""
     $State = Ensure-Property -Object $State -Name "LastControlId" -Value ""
+    $State = Ensure-Property -Object $State -Name "PendingDays" -Value @()
 
     $State.ManualPauseActive = [System.Convert]::ToBoolean($State.ManualPauseActive)
     $State.StartPending = [System.Convert]::ToBoolean($State.StartPending)
@@ -562,7 +564,8 @@ function Format-PauseIntervals {
             $label = if ($interval.PSObject.Properties.Name -contains "Kind") { [string]$interval.Kind } else { "Pause" }
         }
 
-        $parts += ("{0}-{1} ({2})" -f $start.ToString("HH:mm"), $end.ToString("HH:mm"), $label)
+        $endText = if ($end -eq $start.Date.AddDays(1)) { "23:59:59" } else { $end.ToString("HH:mm") }
+        $parts += ("{0}-{1} ({2})" -f $start.ToString("HH:mm"), $endText, $label)
     }
 
     return ($parts -join "; ")
@@ -628,21 +631,10 @@ function ConvertFrom-PauseIntervalsText {
 function Save-State {
     param($State)
 
-    $tmpPath = $StatePath + ".tmp"
-    $backupPath = $StatePath + ".bak"
-    $json = $State | ConvertTo-Json -Depth 4
-
-    if (Test-Path $StatePath) {
-        $stateItem = Get-Item -LiteralPath $StatePath -ErrorAction SilentlyContinue
-
-        if ($null -ne $stateItem -and $stateItem.Length -gt 0) {
-            Copy-Item -LiteralPath $StatePath -Destination $backupPath -Force -ErrorAction SilentlyContinue
-        }
+    Write-ArbeitszeitDataFile -Path $StatePath -Backup -Write {
+        param($tmpPath)
+        $State | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $tmpPath -Encoding UTF8
     }
-
-    $json | Set-Content -LiteralPath $tmpPath -Encoding UTF8
-    Copy-Item -LiteralPath $tmpPath -Destination $StatePath -Force
-    Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
 }
 
 function Recover-StateFromCsv {
@@ -669,7 +661,11 @@ function Recover-StateFromCsv {
 
         $state = New-DayState -Now $Now
         $state.Date = $today
-        $state.StartTime = if ([string]::IsNullOrWhiteSpace([string]$row.Start)) { $Now.ToString("HH:mm:ss") } else { [string]$row.Start }
+        $state.Note = [string]$row.Notiz
+        if ([string]::IsNullOrWhiteSpace([string]$row.Start)) {
+            return $state
+        }
+        $state.StartTime = [string]$row.Start
         $state.EndTime = $Now.ToString("HH:mm:ss")
         $state.StartPending = $false
         $state.StartCandidateAt = ""
@@ -678,7 +674,6 @@ function Recover-StateFromCsv {
         $state.PauseNoonSeconds = Convert-DurationTextToSeconds ([string]$row.Pause_11_55_12_45)
         $state.ManualPauseSeconds = Convert-DurationTextToSeconds ([string]$row.Pause_Manuell)
         $state.PauseIntervals = @(ConvertFrom-PauseIntervalsText -Text ([string]$row.Pausen_Zeitraeume) -Date $Now.Date)
-        $state.Note = [string]$row.Notiz
         $state.LastTimestamp = $Now.ToString("o")
 
         return Ensure-StateProperties $state
@@ -1078,144 +1073,11 @@ function Convert-ToWorkEntryHours {
     return 0.0
 }
 
-function Read-WorkEntries {
-    if (!(Test-Path $ActivityJsonPath)) {
-        return @()
-    }
-
-    try {
-        $loaded = Get-Content -LiteralPath $ActivityJsonPath -Raw | ConvertFrom-Json
-
-        if ($loaded -is [System.Array]) {
-            foreach ($entry in $loaded) {
-                $entry
-            }
-        }
-        elseif ($null -ne $loaded) {
-            $loaded
-        }
-    }
-    catch {
-        return @()
-    }
-}
-
-function Save-WorkEntries {
-    param(
-        [object[]]$Entries
-    )
-
-    $json = "[]"
-
-    if (@($Entries).Count -eq 0) {
-        $json = "[]"
-    }
-    else {
-        $json = @($Entries) | ConvertTo-Json -Depth 5
-    }
-
-    $tmpPath = $ActivityJsonPath + ".tmp"
-    $backupPath = $ActivityJsonPath + ".bak"
-
-    if (Test-Path $ActivityJsonPath) {
-        Copy-Item -LiteralPath $ActivityJsonPath -Destination $backupPath -Force -ErrorAction SilentlyContinue
-    }
-
-    $json | Set-Content -LiteralPath $tmpPath -Encoding UTF8
-    Move-Item -LiteralPath $tmpPath -Destination $ActivityJsonPath -Force
-}
-
-function Write-WorkEntriesCsv {
-    param(
-        [object[]]$Entries
-    )
-
-    $columns = @("Id", "Datum", "ErfasstAm", "Stunden", "Projekt", "Beschreibung")
-    $normalized = @()
-    $deCulture = [System.Globalization.CultureInfo]::GetCultureInfo("de-DE")
-
-    foreach ($entry in @($Entries)) {
-        $normalized += [PSCustomObject][ordered]@{
-            Id           = [string]$entry.Id
-            Datum        = [string]$entry.Datum
-            ErfasstAm    = [string]$entry.ErfasstAm
-            Stunden      = ([double]$entry.Stunden).ToString("N2", $deCulture)
-            Projekt      = [string]$entry.Projekt
-            Beschreibung = [string]$entry.Beschreibung
-        }
-    }
-
-    if ($normalized.Count -eq 0) {
-        [PSCustomObject][ordered]@{
-            Id           = ""
-            Datum        = ""
-            ErfasstAm    = ""
-            Stunden      = ""
-            Projekt      = ""
-            Beschreibung = ""
-        } |
-            Select-Object $columns |
-            Export-Csv -LiteralPath $ActivityCsvPath -Delimiter ";" -NoTypeInformation -Encoding UTF8
-        return
-    }
-
-    $normalized |
-        Sort-Object Datum, ErfasstAm |
-        Select-Object $columns |
-        Export-Csv -LiteralPath $ActivityCsvPath -Delimiter ";" -NoTypeInformation -Encoding UTF8
-}
-
-function Get-WorkEntriesForDate {
-    param(
-        [string]$DateText
-    )
-
-    return @(Read-WorkEntries | Where-Object { [string]$_.Datum -eq $DateText })
-}
-
-function Get-WorkEntrySummaryForDate {
-    param(
-        [string]$DateText
-    )
-
-    $entries = @(Get-WorkEntriesForDate -DateText $DateText)
-    $hours = 0.0
-    $parts = @()
-    $deCulture = [System.Globalization.CultureInfo]::GetCultureInfo("de-DE")
-
-    foreach ($entry in $entries) {
-        $entryHours = 0.0
-
-        try {
-            $entryHours = [double]$entry.Stunden
-        }
-        catch {}
-
-        $hours += $entryHours
-
-        $project = ([string]$entry.Projekt).Trim()
-        $description = ([string]$entry.Beschreibung).Trim()
-        $duration = $entryHours.ToString("N2", $deCulture) + "h"
-
-        if ([string]::IsNullOrWhiteSpace($project)) {
-            $parts += "$description ($duration)"
-        }
-        else {
-            $parts += "${project}: $description ($duration)"
-        }
-    }
-
-    return [PSCustomObject][ordered]@{
-        Count = $entries.Count
-        Hours = $hours
-        Details = ($parts -join " | ")
-    }
-}
-
 function Add-WorkEntry {
     param(
         [datetime]$Now,
-        $Values
+        $Values,
+        [string]$Id
     )
 
     $hours = Convert-ToWorkEntryHours -Value (Get-TextValue -Values $Values -Name "Hours")
@@ -1227,7 +1089,7 @@ function Add-WorkEntry {
     }
 
     $entry = [PSCustomObject][ordered]@{
-        Id           = [guid]::NewGuid().ToString()
+        Id           = $Id
         Datum        = $Now.ToString("yyyy-MM-dd")
         ErfasstAm    = $Now.ToString("o")
         Stunden      = [math]::Round($hours, 2)
@@ -1235,11 +1097,12 @@ function Add-WorkEntry {
         Beschreibung = $description
     }
 
-    $entries = @(Read-WorkEntries)
-    $entries += $entry
-
-    Save-WorkEntries -Entries $entries
-    Write-WorkEntriesCsv -Entries $entries
+    Invoke-ArbeitszeitDataWrite {
+        $entries = @(Read-WorkEntries)
+        if ($entry.Id -notin $entries.Id) {
+            Save-WorkEntries -Entries ($entries + $entry)
+        }
+    }
 }
 
 function Apply-ControlCommand {
@@ -1263,7 +1126,7 @@ function Apply-ControlCommand {
 
     $commandTime = Get-ControlTime -Command $command -Now $Now
 
-    if ($commandTime.Date -ne $Now.Date) {
+    if ($commandTime.Date -ne $Now.Date -and $command.Action -ne "AddWorkEntry") {
         Clear-ControlCommand
         return $State
     }
@@ -1338,7 +1201,7 @@ function Apply-ControlCommand {
         }
 
         "AddWorkEntry" {
-            Add-WorkEntry -Now $commandTime -Values $command.Values
+            Add-WorkEntry -Now $commandTime -Values $command.Values -Id $command.Id
         }
     }
 
@@ -1403,7 +1266,6 @@ function Write-DayToCsv {
 
     $netDecimal = $netSeconds / 3600
     $deCulture = [System.Globalization.CultureInfo]::GetCultureInfo("de-DE")
-    $activitySummary = Get-WorkEntrySummaryForDate -DateText ([string]$State.Date)
     $pauseColumns = @()
 
     foreach ($pause in (Get-ArbeitszeitPauseWindows -Settings $Settings -IncludeDisabled)) {
@@ -1445,16 +1307,19 @@ function Write-DayToCsv {
     $rowValues["Pause_Gesamt"] = Format-Duration $pauseTotal
     $rowValues["Netto"] = Format-Duration $netSeconds
     $rowValues["Netto_Stunden_Dezimal"] = $netDecimal.ToString("N2", $deCulture)
-    $rowValues["Taetigkeiten_Stunden"] = ([double]$activitySummary.Hours).ToString("N2", $deCulture)
-    $rowValues["Taetigkeiten_Anzahl"] = [string]$activitySummary.Count
-    $rowValues["Taetigkeiten_Details"] = [string]$activitySummary.Details
+    $rowValues["Taetigkeiten_Stunden"] = "0,00"
+    $rowValues["Taetigkeiten_Anzahl"] = "0"
+    $rowValues["Taetigkeiten_Details"] = ""
     $rowValues["Status"] = $status
     $rowValues["Notiz"] = [string]$State.Note
     $rowValues["Pausen_Zeitraeume"] = Format-PauseIntervals -Intervals $State.PauseIntervals
 
     $row = [PSCustomObject]$rowValues
 
-    try {
+    Invoke-ArbeitszeitDataWrite {
+        $columns = @($columns)
+        $hasActivitySource = Test-WorkEntriesSource
+        $entries = if ($hasActivitySource) { @(Read-WorkEntries) }
         $existing = @()
 
         if (Test-Path $CsvPath) {
@@ -1466,6 +1331,21 @@ function Write-DayToCsv {
                     }
                 }
             }
+            $sameDay = $existing | Where-Object {
+                $rowDate = Get-WorkDate -DateText ([string]$_.Datum)
+                $null -ne $rowDate -and $rowDate.ToString("yyyy-MM-dd") -eq $State.Date
+            } | Select-Object -Last 1
+            if ($null -ne $sameDay) {
+                $updatedRow = Convert-ToCsvRow -Row $sameDay -Columns $columns
+                foreach ($property in $row.PSObject.Properties) {
+                    if ($property.Name -like "Taetigkeiten_*") {
+                        continue
+                    }
+                    $updatedRow.($property.Name) = $property.Value
+                }
+                $row = $updatedRow
+            }
+
             $existing = $existing | Where-Object {
                 $rowDate = Get-WorkDate -DateText ([string]$_.Datum)
                 $null -eq $rowDate -or $rowDate.ToString("yyyy-MM-dd") -ne $State.Date
@@ -1493,8 +1373,8 @@ function Write-DayToCsv {
             $csvRow = Convert-ToCsvRow -Row $_ -Columns $columns
             $rowDate = Get-WorkDate -DateText ([string]$csvRow.Datum)
 
-            if ($null -ne $rowDate) {
-                $summary = Get-WorkEntrySummaryForDate -DateText $rowDate.ToString("yyyy-MM-dd")
+            if ($hasActivitySource -and $null -ne $rowDate) {
+                $summary = Get-WorkEntrySummaryForDate -DateText $rowDate.ToString("yyyy-MM-dd") -Entries $entries
                 $csvRow.Taetigkeiten_Stunden = ([double]$summary.Hours).ToString("N2", $deCulture)
                 $csvRow.Taetigkeiten_Anzahl = [string]$summary.Count
                 $csvRow.Taetigkeiten_Details = [string]$summary.Details
@@ -1503,7 +1383,7 @@ function Write-DayToCsv {
             $csvRow
         })
 
-        $all |
+        $sortedRows = @($all |
             Sort-Object {
                 $rowDate = Get-WorkDate -DateText ([string]$_.Datum)
 
@@ -1512,11 +1392,8 @@ function Write-DayToCsv {
                 }
 
                 return $rowDate
-            } |
-            Export-Csv -Path $CsvPath -Delimiter ";" -NoTypeInformation -Encoding UTF8
-    }
-    catch {
-        Write-TrackerLog ("CSV-Schreibfehler: " + $_.Exception.ToString())
+            })
+        Write-ArbeitszeitCsv -Path $CsvPath -Rows $sortedRows -Backup
     }
 }
 
@@ -1524,8 +1401,21 @@ function Initialize-State {
     $now = Get-Date
     $loadedState = Load-State
 
-    if ($null -eq $loadedState -or $loadedState.Date -ne $now.ToString("yyyy-MM-dd")) {
+    if ($null -eq $loadedState) {
         return New-DayState -Now $now
+    }
+
+    if ($loadedState.Date -ne $now.ToString("yyyy-MM-dd")) {
+        $newState = Recover-StateFromCsv -Now $now
+        if ($null -eq $newState) {
+            $newState = New-DayState -Now $now
+        }
+        $newState.PendingDays = @($loadedState.PendingDays)
+        $loadedState.PSObject.Properties.Remove("PendingDays")
+        if (-not [bool]$loadedState.StartPending) {
+            $newState.PendingDays += $loadedState
+        }
+        return $newState
     }
 
     # Ausgeschaltete Zeit wird bei Neustart nicht nachtraeglich als Arbeit gezaehlt.
@@ -1552,10 +1442,10 @@ function Initialize-State {
 function Update-StateOnce {
     param(
         $State,
-        $Settings
+        $Settings,
+        [datetime]$Now = (Get-Date)
     )
 
-    $now = Get-Date
     $State = Ensure-PauseStateProperties -State $State -Settings $Settings
     $State = Repair-PauseStateForCurrentDay -State $State -Settings $Settings
     $effectiveIntervalSeconds = [math]::Max(1, [int]$Settings.IntervalSeconds)
@@ -1565,19 +1455,7 @@ function Update-StateOnce {
     $idleSeconds = $idleMilliseconds / 1000.0
 
     if ($State.Date -ne $now.ToString("yyyy-MM-dd")) {
-        $wasManualPauseActive = [bool]$State.ManualPauseActive
-
-        Write-DayToCsv -State $State -Settings $Settings
-
-        $newState = New-DayState -Now $now
-
-        if ($wasManualPauseActive) {
-            $newState.ManualPauseActive = $true
-            $newState.ManualPauseStartedAt = $now.ToString("o")
-            $newState.ManualPauseCountedUntil = $now.ToString("o")
-        }
-
-        return Ensure-PauseStateProperties -State $newState -Settings $Settings
+        return Move-ToNextWorkDay -State $State -Now $now -IdleSeconds $idleSeconds -Settings $Settings
     }
 
     if ([bool]$State.StartPending) {
@@ -1640,6 +1518,21 @@ function Update-StateOnce {
         return $State
     }
 
+    return Add-DayMeasurement -State $State -Now $now -IdleSeconds $idleSeconds -Settings $Settings
+}
+
+function Add-DayMeasurement {
+    param(
+        $State,
+        [datetime]$Now,
+        [double]$IdleSeconds,
+        $Settings,
+        [switch]$AtMidnight,
+        [switch]$SkipControl
+    )
+
+    $effectiveIntervalSeconds = [math]::Max(1, [int]$Settings.IntervalSeconds)
+    $effectiveIdleThresholdSeconds = [math]::Max(1, [int]$Settings.IdleThresholdSeconds)
     $last = [datetime]::Parse($State.LastTimestamp)
     $rawDeltaSeconds = ($now - $last).TotalSeconds
     $measurementStart = $last
@@ -1658,17 +1551,20 @@ function Update-StateOnce {
         $deltaSeconds = 0
     }
 
-    $State = Apply-ControlCommand -State $State -Now $now -MeasurementStart $measurementStart -Settings $Settings
+    if (-not $AtMidnight -and -not $SkipControl) {
+        $State = Apply-ControlCommand -State $State -Now $now -MeasurementStart $measurementStart -Settings $Settings
+    }
 
     $State.GrossSeconds = [double]$State.GrossSeconds + $deltaSeconds
 
     if ($idleSeconds -ge $effectiveIdleThresholdSeconds) {
         $idleStart = $now.AddSeconds(-1 * $idleSeconds)
+        $pauseSample = if ($AtMidnight) { $now.AddTicks(-1) } else { $now }
 
         foreach ($pause in (Get-ArbeitszeitPauseWindows -Settings $Settings)) {
             $State = Add-PauseOverlap `
                 -State $State `
-                -Now $now `
+                -Now $pauseSample `
                 -IdleStart $idleStart `
                 -MeasurementStart $measurementStart `
                 -LimitToMeasurementStart $limitPauseToMeasurementStart `
@@ -1680,10 +1576,87 @@ function Update-StateOnce {
         $State = Add-ManualPauseUntil -State $State -Until $now -MeasurementStart $measurementStart
     }
 
-    $State.EndTime = $now.ToString("HH:mm:ss")
+    $State.EndTime = if ($AtMidnight) { "23:59:59" } else { $now.ToString("HH:mm:ss") }
     $State.LastTimestamp = $now.ToString("o")
 
     return $State
+}
+
+function Move-ToNextWorkDay {
+    param(
+        $State,
+        [datetime]$Now,
+        [double]$IdleSeconds,
+        $Settings
+    )
+
+    $midnight = $Now.Date
+    $last = [datetime]::Parse($State.LastTimestamp)
+    $duration = ($Now - $last).TotalSeconds
+    $continuous = $last.Date -eq $midnight.AddDays(-1) -and
+        $duration -le (4 * [math]::Max(1, [int]$Settings.IntervalSeconds))
+    $newState = Ensure-PauseStateProperties -State (New-DayState -Now $Now) -Settings $Settings
+    $newState.PendingDays = @($State.PendingDays)
+    $newState.LastControlId = $State.LastControlId
+
+    if ([bool]$State.ManualPauseActive) {
+        $pauseStart = if ($continuous -and -not [bool]$State.StartPending) { $midnight } else { $Now }
+        $newState.ManualPauseActive = $true
+        $newState.ManualPauseStartedAt = $pauseStart.ToString("o")
+        $newState.ManualPauseCountedUntil = $pauseStart.ToString("o")
+    }
+
+    if (-not [bool]$State.StartPending) {
+        if ($continuous) {
+            $idleAtMidnight = [math]::Max(0, $IdleSeconds - ($Now - $midnight).TotalSeconds)
+            $State = Add-DayMeasurement -State $State -Now $midnight -IdleSeconds $idleAtMidnight -Settings $Settings -AtMidnight
+
+            if ([bool]$State.ManualPauseActive -or $IdleSeconds -lt [math]::Max(1, [int]$Settings.IdleThresholdSeconds)) {
+                $newState.StartPending = $false
+                $newState.StartTime = "00:00:00"
+                $newState.LastTimestamp = $midnight.ToString("o")
+                $newState = Add-DayMeasurement -State $newState -Now $Now -IdleSeconds $IdleSeconds -Settings $Settings -SkipControl
+            }
+        }
+
+        $State.PSObject.Properties.Remove("PendingDays")
+        $newState.PendingDays += $State
+    }
+
+    return $newState
+}
+
+function Save-TrackerUpdate {
+    param($State, $Settings)
+
+    Save-State $State
+    $pendingCount = @($State.PendingDays).Count
+    foreach ($day in @($State.PendingDays)) {
+        try {
+            Write-DayToCsv -State $day -Settings $Settings
+            $State.PendingDays = @($State.PendingDays | Where-Object { $_.Date -ne $day.Date })
+        }
+        catch {
+            Write-TrackerLog ("CSV-Schreibfehler fuer " + $day.Date + ": " + $_.Exception.Message)
+        }
+    }
+    if (@($State.PendingDays).Count -ne $pendingCount) {
+        Save-State $State
+    }
+
+    try {
+        Sync-WorkEntriesCsv
+    }
+    catch {
+        Write-TrackerLog ("Taetigkeiten-CSV-Schreibfehler: " + $_.Exception.Message)
+    }
+
+    try {
+        Write-DayToCsv -State $State -Settings $Settings
+    }
+    catch {
+        Write-TrackerLog ("CSV-Schreibfehler: " + $_.Exception.Message)
+    }
 }
 
 try {
@@ -1695,8 +1668,7 @@ try {
     $state = Initialize-State
     $state = Ensure-PauseStateProperties -State $state -Settings $settings
 
-    Save-State $state
-    Write-DayToCsv -State $state -Settings $settings
+    Save-TrackerUpdate -State $state -Settings $settings
 
     if ($Once) {
         $settings = Read-ArbeitszeitSettings `
@@ -1705,8 +1677,7 @@ try {
             -IdleThresholdSeconds $IdleThresholdSeconds
 
         $state = Update-StateOnce -State $state -Settings $settings
-        Save-State $state
-        Write-DayToCsv -State $state -Settings $settings
+        Save-TrackerUpdate -State $state -Settings $settings
         exit
     }
 
@@ -1725,8 +1696,7 @@ try {
                 -IdleThresholdSeconds $IdleThresholdSeconds
 
             $state = Update-StateOnce -State $state -Settings $settings
-            Save-State $state
-            Write-DayToCsv -State $state -Settings $settings
+            Save-TrackerUpdate -State $state -Settings $settings
         }
         catch {
             Write-TrackerLog ("Tracker-Loop-Fehler: " + $_.Exception.ToString())

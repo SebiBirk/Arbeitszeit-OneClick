@@ -379,3 +379,197 @@ function Get-ArbeitszeitPauseWindows {
 
     return @($windows | Where-Object { [System.Convert]::ToBoolean($_.Enabled) })
 }
+
+function Invoke-ArbeitszeitDataWrite {
+    param([scriptblock]$Action)
+
+    $dataMutex = [System.Threading.Mutex]::new($false, "ArbeitszeitDataWrite")
+    $acquired = $false
+    try {
+        try {
+            $acquired = $dataMutex.WaitOne(5000)
+        }
+        catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
+        }
+
+        if (-not $acquired) {
+            throw "Die Arbeitszeitdateien werden gerade von einem anderen Prozess gespeichert."
+        }
+
+        & $Action
+    }
+    finally {
+        if ($acquired) {
+            $dataMutex.ReleaseMutex()
+        }
+        $dataMutex.Dispose()
+    }
+}
+
+function Write-ArbeitszeitDataFile {
+    param(
+        [string]$Path,
+        [scriptblock]$Write,
+        [switch]$Backup
+    )
+
+    $tmpPath = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        & $Write $tmpPath
+        if ([System.IO.File]::Exists($Path)) {
+            $backupPath = if ($Backup) { "$Path.bak" } else { [NullString]::Value }
+            [System.IO.File]::Replace($tmpPath, $Path, $backupPath)
+        }
+        else {
+            [System.IO.File]::Move($tmpPath, $Path)
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $tmpPath -ErrorAction SilentlyContinue
+    }
+}
+
+function Write-ArbeitszeitCsv {
+    param([string]$Path, [object[]]$Rows, [switch]$Backup)
+
+    Write-ArbeitszeitDataFile -Path $Path -Backup:$Backup -Write {
+        param($tmpPath)
+        $Rows | Export-Csv -LiteralPath $tmpPath -Delimiter ";" -NoTypeInformation -Encoding UTF8
+    }
+}
+
+function Test-WorkEntriesSource {
+    return (($ActivityJsonPath -and (Test-Path -LiteralPath $ActivityJsonPath)) -or
+        ($ActivityCsvPath -and (Test-Path -LiteralPath $ActivityCsvPath)))
+}
+
+function Read-WorkEntries {
+    if (Test-Path -LiteralPath $ActivityJsonPath) {
+        $loaded = Get-Content -LiteralPath $ActivityJsonPath -Raw | ConvertFrom-Json
+        foreach ($entry in $loaded) {
+            $entry
+        }
+        return
+    }
+
+    if (Test-Path -LiteralPath $ActivityCsvPath) {
+        $deCulture = [System.Globalization.CultureInfo]::GetCultureInfo("de-DE")
+        foreach ($row in (Import-Csv -LiteralPath $ActivityCsvPath -Delimiter ";")) {
+            if ([string]::IsNullOrWhiteSpace($row.Datum)) {
+                continue
+            }
+
+            $hours = [double]::Parse($row.Stunden, $deCulture)
+            $date = Get-WorkDate -DateText $row.Datum
+            $row.Datum = if ($null -ne $date) { $date.ToString("yyyy-MM-dd") } else { $row.Datum }
+            $row.Stunden = $hours
+            $row
+        }
+    }
+}
+
+function Save-WorkEntries {
+    param([object[]]$Entries)
+
+    Write-ArbeitszeitDataFile -Path $ActivityJsonPath -Backup -Write {
+        param($tmpPath)
+        ConvertTo-Json -InputObject @($Entries) -Depth 5 |
+            Set-Content -LiteralPath $tmpPath -Encoding UTF8
+    }
+}
+
+function Write-WorkEntriesCsv {
+    param(
+        [object[]]$Entries
+    )
+
+    $columns = @("Id", "Datum", "ErfasstAm", "Stunden", "Projekt", "Beschreibung")
+    $normalized = @()
+    $deCulture = [System.Globalization.CultureInfo]::GetCultureInfo("de-DE")
+
+    foreach ($entry in @($Entries)) {
+        $normalized += [PSCustomObject][ordered]@{
+            Id           = [string]$entry.Id
+            Datum        = [string]$entry.Datum
+            ErfasstAm    = [string]$entry.ErfasstAm
+            Stunden      = ([double]$entry.Stunden).ToString("N2", $deCulture)
+            Projekt      = [string]$entry.Projekt
+            Beschreibung = [string]$entry.Beschreibung
+        }
+    }
+
+    if ($normalized.Count -eq 0) {
+        $normalized = @([PSCustomObject][ordered]@{
+            Id = ""
+            Datum = ""
+            ErfasstAm = ""
+            Stunden = ""
+            Projekt = ""
+            Beschreibung = ""
+        })
+    }
+
+    $rows = @($normalized | Sort-Object Datum, ErfasstAm | Select-Object $columns)
+    Write-ArbeitszeitCsv -Path $ActivityCsvPath -Rows $rows
+}
+
+function Sync-WorkEntriesCsv {
+    param([switch]$Force)
+
+    $json = Get-Item -LiteralPath $ActivityJsonPath -ErrorAction SilentlyContinue
+    $csv = Get-Item -LiteralPath $ActivityCsvPath -ErrorAction SilentlyContinue
+    if ($null -ne $json -and ($Force -or $null -eq $csv -or $json.LastWriteTimeUtc -gt $csv.LastWriteTimeUtc)) {
+        Invoke-ArbeitszeitDataWrite {
+            Write-WorkEntriesCsv -Entries @(Read-WorkEntries)
+        }
+    }
+}
+
+function Get-WorkEntriesForDate {
+    param(
+        [string]$DateText
+    )
+
+    return @(Read-WorkEntries | Where-Object { [string]$_.Datum -eq $DateText })
+}
+
+function Get-WorkEntrySummaryForDate {
+    param(
+        [string]$DateText,
+        [object[]]$Entries = @(Read-WorkEntries)
+    )
+
+    $dayEntries = @($Entries | Where-Object { [string]$_.Datum -eq $DateText })
+    $hours = 0.0
+    $parts = @()
+    $deCulture = [System.Globalization.CultureInfo]::GetCultureInfo("de-DE")
+
+    foreach ($entry in $dayEntries) {
+        $entryHours = 0.0
+
+        try {
+            $entryHours = [double]$entry.Stunden
+        }
+        catch {}
+
+        $hours += $entryHours
+
+        $project = ([string]$entry.Projekt).Trim()
+        $description = ([string]$entry.Beschreibung).Trim()
+        $duration = $entryHours.ToString("N2", $deCulture) + "h"
+
+        if ([string]::IsNullOrWhiteSpace($project)) {
+            $parts += "$description ($duration)"
+        }
+        else {
+            $parts += "${project}: $description ($duration)"
+        }
+    }
+
+    return [PSCustomObject][ordered]@{
+        Count = $dayEntries.Count
+        Hours = $hours
+        Details = ($parts -join " | ")
+    }
+}

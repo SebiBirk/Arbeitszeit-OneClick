@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $trackerPath = Join-Path $repoRoot "Arbeitszeit.ps1"
@@ -177,6 +177,24 @@ Import-FunctionsFromFile -Path $trackerPath -Names @(
     "Get-PauseCsvColumnName",
     "Get-EditedPauseCountedUntil",
     "Apply-CorrectedPauseIntervals",
+    "Get-MinDate",
+    "Get-MaxDate",
+    "New-DayState",
+    "Ensure-StateProperties",
+    "Move-ToNextWorkDay",
+    "Add-DayMeasurement",
+    "Add-PauseOverlap",
+    "Add-ManualPauseUntil",
+    "Save-State",
+    "Load-State",
+    "Load-ControlCommand",
+    "Get-ControlTime",
+    "Clear-ControlCommand",
+    "Apply-ControlCommand",
+    "Get-TextValue",
+    "Convert-ToWorkEntryHours",
+    "Add-WorkEntry",
+    "Save-TrackerUpdate",
     "Convert-ToCsvRow",
     "Write-DayToCsv"
 )
@@ -321,10 +339,6 @@ try {
     $script:TrackerLogPath = Join-Path $testDir "tracker.log"
 
     function Write-TrackerLog { param([string]$Message) }
-    function Get-WorkEntrySummaryForDate {
-        param([string]$DateText)
-        return [PSCustomObject]@{ Hours = 0.0; Count = 0; Details = "" }
-    }
 
     [PSCustomObject][ordered]@{
         Datum                 = "2026-08-25"
@@ -372,14 +386,11 @@ finally {
 }
 
 Import-FunctionsFromFile -Path $displayPath -Names @(
-    "Read-WorkEntries",
-    "Save-WorkEntries",
-    "Write-WorkEntriesCsv",
-    "Get-WorkEntriesForDate",
-    "Get-WorkEntrySummaryForDate",
     "Get-DisplayPauseCsvColumnName",
     "Read-WorkCsvRows",
     "Update-WorkCsvActivityColumns",
+    "Publish-WorkEntryChanges",
+    "Write-AppLog",
     "Add-WorkEntryLocal",
     "Save-HistoricalWorkDay"
 )
@@ -398,6 +409,8 @@ try {
     $script:ActivityJsonPath = Join-Path $historyTestDir "taetigkeiten.json"
     $script:ActivityCsvPath = Join-Path $historyTestDir "Arbeitszeit_Taetigkeiten.csv"
     $script:LogPath = Join-Path $historyTestDir "display.log"
+    $script:StatePath = Join-Path $historyTestDir "state.json"
+    $script:ControlPath = Join-Path $historyTestDir "control.json"
 
     [PSCustomObject][ordered]@{
         Datum                 = "2026-08-25"
@@ -447,6 +460,15 @@ try {
     $historyRows = @(Import-Csv -LiteralPath $script:CsvPath -Delimiter ";")
     Assert-Equal 2 $historyRows.Count "Ein fehlender vergangener Arbeitstag kann nachgetragen werden"
 
+    [PSCustomObject][ordered]@{
+        Id = "legacy-entry"
+        Datum = "25.08.2026"
+        ErfasstAm = "2026-08-25T13:00:00"
+        Stunden = "1,25"
+        Projekt = "4711"
+        Beschreibung = "Alte Buchung"
+    } | Export-Csv -LiteralPath $script:ActivityCsvPath -Delimiter ";" -NoTypeInformation -Encoding UTF8
+
     Add-WorkEntryLocal `
         -Hours 1.5 `
         -Description "Dokumentation nachgetragen" `
@@ -459,6 +481,83 @@ try {
     $activityDayRow = @(Import-Csv -LiteralPath $script:CsvPath -Delimiter ";" | Where-Object { $_.Datum -eq "2026-08-26" })[0]
     Assert-Equal "1" ([string]$activityDayRow.Taetigkeiten_Anzahl) "TÃ¤tigkeitsanzahl wird in der Arbeitszeit-CSV aktualisiert"
     Assert-Equal "1,50" ([string]$activityDayRow.Taetigkeiten_Stunden) "TÃ¤tigkeitsstunden werden in der Arbeitszeit-CSV aktualisiert"
+
+    $legacy = @(Get-WorkEntriesForDate -DateText "2026-08-25")
+    Assert-Equal 1 $legacy.Count "CSV-Altbestand wird beim ersten Speichern in JSON uebernommen"
+    Assert-Equal 1.25 $legacy[0].Stunden "CSV-Dezimalstunden bleiben erhalten"
+
+    $beforeMidnight = [datetime]"2026-08-27T23:59:58"
+    $afterMidnight = [datetime]"2026-08-28T00:00:03"
+    $rolloverSettings = New-ArbeitszeitDefaultSettings
+    $nightState = New-DayState -Now $beforeMidnight
+    $nightState.StartPending = $false
+    $nightState.StartTime = "23:00:00"
+    $nightState.EndTime = "23:59:58"
+    $nightState.GrossSeconds = 3598
+    $nightState = Move-ToNextWorkDay -State $nightState -Now $afterMidnight -IdleSeconds 1 -Settings $rolloverSettings
+    Assert-Equal "00:00:00" $nightState.StartTime "Fortgesetzte Arbeit beginnt am Folgetag um Mitternacht"
+    Assert-Equal 3 $nightState.GrossSeconds "Die Sekunden nach Mitternacht zaehlen zum Folgetag"
+    Assert-Equal 3600 $nightState.PendingDays[0].GrossSeconds "Die Sekunden vor Mitternacht zaehlen zum Vortag"
+
+    $csvLock = [IO.File]::Open($script:CsvPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        Save-TrackerUpdate -State $nightState -Settings $rolloverSettings
+        $nightState = Load-State
+        Assert-Equal 1 @($nightState.PendingDays).Count "Der blockierte Vortag bleibt nach dem Neuladen im Zustand"
+    }
+    finally {
+        $csvLock.Dispose()
+    }
+
+    Save-TrackerUpdate -State $nightState -Settings $rolloverSettings
+    Save-TrackerUpdate -State $nightState -Settings $rolloverSettings
+    $nightRows = @(Import-Csv -LiteralPath $script:CsvPath -Delimiter ";" | Where-Object { $_.Datum -in @("2026-08-27", "2026-08-28") })
+    Assert-Equal 0 @((Load-State).PendingDays).Count "Ein exportierter Vortag wird aus der Warteschlange entfernt"
+    Assert-Equal 2 $nightRows.Count "Wiederholte Exporte erzeugen genau eine Zeile pro Kalendertag"
+    Assert-Equal "01:00:00" $nightRows[0].Brutto "Nachgeholter CSV-Export erhaelt den Vortag"
+    Assert-Equal "00:00:03" $nightRows[1].Brutto "Nachgeholter CSV-Export erhaelt den Folgetag"
+
+    $pauseState = New-DayState -Now $beforeMidnight
+    $pauseState.StartPending = $false
+    $pauseState.StartTime = "23:00:00"
+    $pauseState.GrossSeconds = 3598
+    $pauseState.ManualPauseActive = $true
+    $pauseState.ManualPauseStartedAt = $beforeMidnight.ToString("o")
+    $pauseState.ManualPauseCountedUntil = $beforeMidnight.ToString("o")
+    $pauseState = Move-ToNextWorkDay -State $pauseState -Now $afterMidnight -IdleSeconds 60 -Settings $rolloverSettings
+    Assert-Equal 2 $pauseState.PendingDays[0].ManualPauseSeconds "Laufende Pause wird bis Mitternacht dem Vortag zugerechnet"
+    Assert-Equal 3 $pauseState.ManualPauseSeconds "Laufende Pause setzt sich nach Mitternacht fort"
+    Assert-Equal "23:59-23:59:59 (Manuell)" (Format-PauseIntervals -Intervals $pauseState.PendingDays[0].PauseIntervals) "Das Pausenende bleibt im CSV-Zeitformat lesbar"
+
+    $restartGap = New-DayState -Now $beforeMidnight
+    $restartGap.StartPending = $false
+    $restartGap.GrossSeconds = 3598
+    $restartGap = Move-ToNextWorkDay -State $restartGap -Now $afterMidnight.AddHours(8) -IdleSeconds 1 -Settings $rolloverSettings
+    Assert-True -Condition $restartGap.StartPending -Message "Standby ueber Mitternacht zaehlt keine Arbeitszeit"
+    Assert-Equal 3598 $restartGap.PendingDays[0].GrossSeconds "Nach Standby bleibt die gemessene Zeit des Vortags erhalten"
+
+    $activityLock = [IO.File]::Open($script:ActivityCsvPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        Add-WorkEntryLocal -Hours 0.75 -Description "Bei geoeffneter CSV gespeichert" -Project "4711" -Date $afterMidnight
+        Assert-Equal 3 @(Read-WorkEntries).Count "JSON speichert auch bei blockierter Taetigkeits-CSV"
+        Assert-Equal 2 @(Import-Csv -LiteralPath $script:ActivityCsvPath -Delimiter ";").Count "Blockierte Taetigkeits-CSV bleibt intakt"
+    }
+    finally {
+        $activityLock.Dispose()
+    }
+
+    $command = [PSCustomObject]@{
+        Id = "legacy-command"
+        Action = "AddWorkEntry"
+        CreatedAt = $beforeMidnight.ToString("o")
+        Values = [PSCustomObject]@{ Hours = "1,25"; Description = "Speichern vor Mitternacht"; Project = "4711" }
+    }
+    $command | ConvertTo-Json | Set-Content -LiteralPath $script:ControlPath -Encoding UTF8
+    $nightState = Apply-ControlCommand -State $nightState -Now $afterMidnight -MeasurementStart $afterMidnight -Settings $rolloverSettings
+    Save-TrackerUpdate -State $nightState -Settings $rolloverSettings
+    $activityRows = @(Import-Csv -LiteralPath $script:ActivityCsvPath -Delimiter ";")
+    Assert-Equal 4 $activityRows.Count "Der automatische Export holt alle Taetigkeiten nach"
+    Assert-Equal "2026-08-27" ($activityRows | Where-Object Id -eq "legacy-command").Datum "Ein vor Mitternacht gesendeter Eintrag behält sein Buchungsdatum"
 }
 finally {
     if (Test-Path -LiteralPath $historyTestDir) {
