@@ -1,5 +1,7 @@
 # Arbeitszeit OneClick
 
+Seit Version 2 läuft Arbeitszeit OneClick als native Rust-Anwendung für Windows. Bedienung und Build stehen in [README-Rust.md](README-Rust.md).
+
 Arbeitszeit OneClick ist eine lokale Arbeitszeiterfassung für Windows. Das Tool
 zeichnet Arbeitsbeginn, Arbeitsende und Nettoarbeitszeit auf, berücksichtigt
 Inaktivität innerhalb frei konfigurierbarer Pausenfenster und stellt den
@@ -22,7 +24,7 @@ keinen Cloud-Dienst und kein Benutzerkonto.
 - Monats- und Gesamtüberstundensaldo auf Basis der Wochenarbeitszeit
 - Export eines erweiterten Arbeitszeitberichts als HTML beziehungsweise PDF
 - Benachrichtigung beim Erreichen des Tagesziels
-- Autostart über die Windows-Aufgabenplanung
+- Autostart beim Windows-Login mit Anzeige im Infobereich
 - Installation pro Benutzer, normalerweise ohne Administratorrechte
 
 ## Schnellinstallation
@@ -38,14 +40,16 @@ Die OneClick-Installation verwendet standardmäßig diesen Ordner:
 %LOCALAPPDATA%\Arbeitszeit
 ```
 
-Bei einer Aktualisierung erkennt der Installer vorhandene Installationen unter
-`%LOCALAPPDATA%\Arbeitszeit` und `C:\Arbeitszeit`. Falls beide existieren, wird
-automatisch die Installation mit der größeren CSV-Datenhistorie aktualisiert;
-parallel laufende alte Programmprozesse werden beendet, die alten Datendateien
-jedoch nicht gelöscht.
+Ein Upgrade verwendet den Ordner der bisherigen Installation weiter. Das Setup
+bevorzugt den Datenordner des registrierten Trackers. Ohne registrierten Tracker
+prüft es `%LOCALAPPDATA%\Arbeitszeit` und `C:\Arbeitszeit` und bevorzugt den
+Datenbestand mit mehr Tageszeilen. CSV-Dateien, Tätigkeiten und Einstellungen
+werden vor dem ersten Start der neuen Version gesichert.
 
-Sie richtet den Autostart für Tracker und Anzeige ein, erstellt Verknüpfungen
-im Startmenü sowie auf dem Desktop und startet die Anwendung direkt.
+Das Setup legt Programmdateien unter `%LOCALAPPDATA%\Programs\Arbeitszeit` ab,
+aktualisiert die Verknüpfungen, deaktiviert die alten PowerShell-Aufgaben und
+startet die neue Anzeige im Infobereich. Beim nächsten Login startet sie für
+den aktuellen Windows-Benutzer automatisch.
 
 ## Bedienung
 
@@ -109,34 +113,15 @@ geschlossen werden, da Excel sie während der Bearbeitung sperren kann.
 
 ## Voraussetzungen
 
-- Windows
-- Windows PowerShell 5.1
-- .NET Framework einschließlich C#-Compiler
-
-Der Installer erstellt zwei kleine EXE-Hosts für Tracker und Anzeige. Die
-eigentliche Programmlogik bleibt in den enthaltenen PowerShell-Skripten
-nachvollziehbar.
-
-## Installation aus dem Quellcode
-
-Für eine technische Installation in `C:\Arbeitszeit`:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\Install-Arbeitszeit.ps1"
-```
-
-Ein anderer Zielordner kann übergeben werden:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\Install-Arbeitszeit.ps1" -InstallDir "$env:LOCALAPPDATA\Arbeitszeit"
-```
+- Windows 10 oder 11 (x64)
+- Windows PowerShell 5.1 für das Setup
 
 ## Paket bauen
 
 Das verteilbare Paket wird mit folgendem Befehl erstellt:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\Build-MitarbeiterPackage.ps1"
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\Build-RustPackage.ps1"
 ```
 
 Das Ergebnis liegt anschließend unter:
@@ -145,17 +130,10 @@ Das Ergebnis liegt anschließend unter:
 dist\Arbeitszeit-OneClick.zip
 ```
 
-## Technischer Testlauf
-
-Nach einer manuellen Installation kann der Tracker einmalig ausgeführt werden:
+## Tests
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "C:\Arbeitszeit\Arbeitszeit.ps1" -Once
-```
-
-Die automatischen Kompatibilitäts- und Feature-Tests lassen sich aus dem
-Projektordner starten:
-
-```powershell
+cargo test --locked
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-Features.ps1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-RustInstaller.ps1"
 ```

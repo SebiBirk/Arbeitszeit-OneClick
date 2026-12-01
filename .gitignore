@@ -1,5 +1,6 @@
 # Build-Ausgaben
 dist/
+/target/
 
 # Lokal erzeugte Arbeitszeit- und Zustandsdaten
 Arbeitszeiten.csv

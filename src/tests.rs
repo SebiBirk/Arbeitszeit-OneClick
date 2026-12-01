@@ -1,0 +1,224 @@
+use crate::{
+    model,
+    store::{Store, field, session_from_row},
+    track_once,
+};
+use chrono::{Duration, Local, NaiveDateTime};
+use std::{fs, os::windows::fs::OpenOptionsExt};
+
+fn at(value: &str) -> NaiveDateTime {
+    model::timestamp(value).unwrap()
+}
+
+fn running_last(last: NaiveDateTime) -> model::Session {
+    model::Session {
+        start_time: "23:00:00".into(),
+        end_time: "23:59:58".into(),
+        gross_seconds: 3598.0,
+        start_pending: false,
+        ..model::Session::new(last)
+    }
+}
+
+#[test]
+fn splits_running_shift_without_losing_seconds() {
+    let mut state = running_last(at("2026-08-27T23:59:58"));
+    model::advance(
+        &mut state,
+        at("2026-08-28T00:00:03"),
+        Duration::seconds(1),
+        &model::Preferences::default(),
+    );
+    assert_eq!(state.start_time, "00:00:00");
+    assert_eq!(state.net(), 3);
+    assert_eq!(state.pending_days[0].net(), 3600);
+    assert_eq!(state.pending_days[0].end_time, "23:59:59");
+}
+
+#[test]
+fn running_pause_keeps_its_duration_across_midnight() {
+    let last = at("2026-08-27T23:59:58");
+    let mut state = running_last(last);
+    state.toggle_manual_pause(last);
+    model::advance(
+        &mut state,
+        at("2026-08-28T00:00:03"),
+        Duration::seconds(70),
+        &model::Preferences::default(),
+    );
+    assert!(state.manual_pause_active);
+    assert_eq!(state.manual_pause_seconds, 3.0);
+    assert_eq!(state.pending_days[0].manual_pause_seconds, 2.0);
+    assert_eq!(state.net(), 0);
+}
+
+#[test]
+fn confirms_first_activity_just_before_midnight() {
+    let last = at("2026-08-27T23:59:58");
+    let mut state = model::Session::new(last);
+    state.start_candidate_at = model::stamp(last);
+    model::advance(
+        &mut state,
+        at("2026-08-28T00:00:03"),
+        Duration::seconds(1),
+        &model::Preferences::default(),
+    );
+    assert_eq!(state.pending_days[0].net(), 2);
+    assert_eq!(state.net(), 3);
+}
+
+#[test]
+fn standby_does_not_create_hours_at_midnight_or_auto_pause() {
+    let mut state = running_last(at("2026-08-27T23:59:58"));
+    let settings = model::Preferences::default();
+    model::advance(
+        &mut state,
+        at("2026-08-28T08:00:00"),
+        Duration::seconds(1),
+        &settings,
+    );
+    assert!(state.start_pending);
+    assert_eq!(state.pending_days[0].gross_seconds, 3598.0);
+    let mut state = running_last(at("2026-08-27T08:00:00"));
+    state.start_time = "08:00:00".into();
+    model::advance(
+        &mut state,
+        at("2026-08-27T09:10:00"),
+        Duration::minutes(15),
+        &settings,
+    );
+    assert_eq!(state.gross_seconds, 3603.0);
+    assert_eq!(state.pause_total(), 5);
+}
+
+#[test]
+fn imports_older_csv_keeps_unknown_columns_and_preserves_input_files() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let daily = b"\xef\xbb\xbfDatum;Start;Ende;Brutto;Netto;Pause_Gesamt;Alte_Spalte\r\n27.08.2026;08:00;16:00;08:00:00;07:30:00;00:30:00;bleibt\r\n";
+    let activities = b"\xef\xbb\xbfId;Datum;ErfasstAm;Stunden;Projekt;Beschreibung\r\n123;27.08.2026;2026-08-27T13:00:00;1,25;42;Dokumentation\r\n";
+    fs::write(source.path().join("Arbeitszeiten.csv"), daily).unwrap();
+    fs::write(
+        source.path().join("Arbeitszeit_Taetigkeiten.csv"),
+        activities,
+    )
+    .unwrap();
+    let store = Store::new(target.path().to_owned()).unwrap();
+    assert_eq!(store.bootstrap(source.path()).unwrap(), 2);
+    assert!(store.bootstrap(source.path()).is_err());
+    let entries = store.entries().unwrap();
+    assert_eq!(entries[0].stunden, 1.25);
+    assert_eq!(entries[0].datum, "2026-08-27");
+    let prefs = store.preferences().unwrap();
+    let mut state = session_from_row(
+        &store.days().unwrap().rows[0],
+        at("2026-11-30T13:00:00"),
+        &prefs,
+    );
+    assert_eq!(state.net(), 27_000);
+    state.note = "Geprüft".into();
+    store.write_days(&[&state], &prefs, &entries).unwrap();
+    let days = store.days().unwrap();
+    assert_eq!(days.rows.len(), 1);
+    assert_eq!(field(&days.rows[0], "Alte_Spalte"), "bleibt");
+    assert_eq!(field(&days.rows[0], "Taetigkeiten_Stunden"), "1,25");
+    assert_eq!(
+        fs::read(source.path().join("Arbeitszeiten.csv")).unwrap(),
+        daily
+    );
+    assert_eq!(
+        fs::read(source.path().join("Arbeitszeit_Taetigkeiten.csv")).unwrap(),
+        activities
+    );
+}
+
+#[test]
+fn legacy_state_pause_intervals_are_not_counted_twice() {
+    let mut state = running_last(at("2026-08-27T23:59:58"));
+    let start = at("2026-08-27T23:05:00");
+    let end = at("2026-08-27T23:20:00");
+    let mut imported = model::Pause::new("Imported", "Manuell", start, end);
+    imported.kind = "Imported".into();
+    state.pause_intervals.push(imported);
+    state.manual_pause_seconds = 900.0;
+    assert_eq!(state.pause_total(), 900);
+}
+
+#[test]
+fn locked_csv_retains_pending_day_until_next_run() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::new(directory.path().to_owned()).unwrap();
+    let csv = store.path().join("Arbeitszeiten.csv");
+    fs::write(&csv, b"Datum;Start;Ende;Netto\r\n").unwrap();
+    let now = Local::now().naive_local();
+    let mut state = model::Session::new(now);
+    state
+        .pending_days
+        .push(running_last(at("2026-08-27T23:59:58")));
+    store.save_session(&state).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&csv)
+        .unwrap();
+    assert!(track_once(&store, true).is_err());
+    assert_eq!(
+        store
+            .session(now, &store.preferences().unwrap())
+            .unwrap()
+            .pending_days
+            .len(),
+        1
+    );
+    drop(lock);
+    track_once(&store, true).unwrap();
+    track_once(&store, true).unwrap();
+    let past = store.days().unwrap();
+    assert_eq!(past.rows.len(), 1);
+    assert_eq!(field(&past.rows[0], "Netto"), "00:59:58");
+    assert!(
+        store
+            .session(now, &store.preferences().unwrap())
+            .unwrap()
+            .pending_days
+            .is_empty()
+    );
+}
+
+#[test]
+fn locked_activity_export_retries_from_json() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::new(directory.path().to_owned()).unwrap();
+    let csv = store.path().join("Arbeitszeit_Taetigkeiten.csv");
+    fs::write(&csv, b"Id;Datum;ErfasstAm;Stunden;Projekt;Beschreibung\r\n").unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&csv)
+        .unwrap();
+    let item = model::Entry {
+        id: "456".into(),
+        datum: "2026-08-27".into(),
+        erfasst_am: "2026-08-27T14:00:00".into(),
+        stunden: 1.75,
+        projekt: "42".into(),
+        beschreibung: "Schichtbericht".into(),
+    };
+    store.save_entries(&[item]).unwrap();
+    assert!(
+        fs::read(store.path().join("taetigkeiten.json"))
+            .unwrap()
+            .starts_with(b"\xef\xbb\xbf")
+    );
+    assert!(
+        store
+            .export_entries_if_needed(&store.entries().unwrap())
+            .is_err()
+    );
+    drop(lock);
+    store
+        .export_entries_if_needed(&store.entries().unwrap())
+        .unwrap();
+    let exported = crate::store::Table::read(&csv).unwrap();
+    assert_eq!(field(&exported.rows[0], "Stunden"), "1,75");
+}
