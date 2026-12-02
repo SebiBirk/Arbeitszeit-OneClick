@@ -20,6 +20,8 @@ Wer nur die portable Variante verwendet hat, kann den Tracker im Infobereich bee
 
 Die Erfassung läuft in einem eigenen Hintergrundprozess. Das Schließen des Fensters blendet die Anzeige in den Infobereich aus. Über das Symbol im Infobereich lässt sie sich wieder öffnen oder zusammen mit der Erfassung beenden.
 
+Der Tracker sichert den aktuellen Stand bei jeder Messung. Beim laufenden Erfassen aktualisiert er die Tages-CSV ungefähr einmal pro Minute. Arbeitsbeginn, Tageswechsel und reguläres Beenden lösen zusätzlich einen Export aus.
+
 ## Daten aus einem anderen Ordner übernehmen
 
 Für einen zusätzlichen Datenbestand einen leeren Zielordner verwenden. Die Dateien werden kopiert.

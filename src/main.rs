@@ -12,15 +12,29 @@ mod tests;
 
 use chrono::Local;
 use model::{advance, date, stamp};
-use std::{fs, io, path::PathBuf, thread, time::Duration};
+use std::{
+    fs, io,
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
 use store::{Result, Store, field, session_from_row};
 
-fn track_once(store: &Store, resuming: bool) -> Result<u64> {
+const DAY_EXPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+struct TrackingUpdate {
+    interval_seconds: u64,
+    activity_export: Result<()>,
+}
+
+fn track_once(store: &Store, resuming: bool, export_today: bool) -> Result<TrackingUpdate> {
     let _guard = platform::data_lock()?;
     let settings = store.preferences()?;
     let now = Local::now().naive_local();
     let mut state = store.session(now, &settings)?;
-    let recover_today = resuming && date(&state.date) != Some(now.date());
+    let changed_day = date(&state.date) != Some(now.date());
+    let recover_today = resuming && changed_day;
+    let waiting_for_start = state.start_pending;
     if resuming {
         state.last_timestamp = stamp(now);
     }
@@ -53,9 +67,10 @@ fn track_once(store: &Store, resuming: bool) -> Result<u64> {
     store.save_session(&state)?;
 
     let entries = store.entries()?;
-    let activity_result = store.export_entries_if_needed(&entries);
+    let activity_export = store.export_entries_if_needed(&entries);
     let mut due: Vec<_> = state.pending_days.iter().collect();
-    if !state.start_pending || !state.note.is_empty() {
+    let started_work = !state.start_pending && (waiting_for_start || changed_day);
+    if (export_today || started_work) && (!state.start_pending || !state.note.is_empty()) {
         due.push(&state);
     }
     if !due.is_empty() {
@@ -65,8 +80,10 @@ fn track_once(store: &Store, resuming: bool) -> Result<u64> {
             store.save_session(&state)?;
         }
     }
-    activity_result?;
-    Ok(settings.interval_seconds)
+    Ok(TrackingUpdate {
+        interval_seconds: settings.interval_seconds,
+        activity_export,
+    })
 }
 
 fn track(store: &Store, once: bool, shares_legacy_directory: bool) -> Result<()> {
@@ -88,38 +105,47 @@ fn track(store: &Store, once: bool, shares_legacy_directory: bool) -> Result<()>
     let stop_file = store.path().join("rust-tracker.stop");
     let mut last_error = String::new();
     let mut resuming = true;
+    let mut next_day_export = Instant::now();
     let mut reminders = platform::ReminderNotifier::default();
     loop {
         if !once && stop_file.exists() {
             fs::remove_file(&stop_file)?;
-            return Ok(());
+            return track_once(store, resuming, true)?.activity_export;
         }
-        let result = track_once(store, resuming);
+        let export_today = once || Instant::now() >= next_day_export;
+        let result = track_once(store, resuming, export_today);
         if once {
-            return result.map(|_| ());
+            return result?.activity_export;
         }
         resuming = false;
         reminders.poll(store);
-        let interval = match result {
-            Ok(interval) => {
-                if error_file.exists() {
-                    let _ = fs::remove_file(&error_file);
+        let (interval, error) = match result {
+            Ok(update) => {
+                if export_today {
+                    next_day_export = Instant::now() + DAY_EXPORT_INTERVAL;
                 }
-                last_error.clear();
-                interval
+                (update.interval_seconds, update.activity_export.err())
             }
-            Err(error) => {
-                let message = error.to_string();
-                if last_error != message {
-                    let _ = fs::write(&error_file, &message);
-                    last_error = message;
-                }
+            Err(error) => (
                 store
                     .preferences()
                     .map(|settings| settings.interval_seconds)
-                    .unwrap_or(5)
-            }
+                    .unwrap_or(5),
+                Some(error),
+            ),
         };
+        if let Some(error) = error {
+            let message = error.to_string();
+            if last_error != message {
+                let _ = fs::write(&error_file, &message);
+                last_error = message;
+            }
+        } else {
+            if error_file.exists() {
+                let _ = fs::remove_file(&error_file);
+            }
+            last_error.clear();
+        }
         thread::sleep(Duration::from_secs(interval));
     }
 }

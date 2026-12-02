@@ -315,7 +315,7 @@ fn locked_csv_retains_pending_day_until_next_run() {
         .share_mode(1)
         .open(&csv)
         .unwrap();
-    assert!(track_once(&store, true).is_err());
+    assert!(track_once(&store, true, false).is_err());
     assert_eq!(
         store
             .session(now, &store.preferences().unwrap())
@@ -325,8 +325,8 @@ fn locked_csv_retains_pending_day_until_next_run() {
         1
     );
     drop(lock);
-    track_once(&store, true).unwrap();
-    track_once(&store, true).unwrap();
+    track_once(&store, true, false).unwrap();
+    track_once(&store, true, false).unwrap();
     let past = store.days().unwrap();
     let restored: Vec<_> = past
         .rows
@@ -342,6 +342,35 @@ fn locked_csv_retains_pending_day_until_next_run() {
             .pending_days
             .is_empty()
     );
+}
+
+#[test]
+fn tracker_checkpoints_without_rewriting_daily_csv_between_exports() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::new(directory.path().to_owned()).unwrap();
+    let csv = store.path().join("Arbeitszeiten.csv");
+    let original = b"Datum;Start;Ende;Netto\r\n";
+    fs::write(&csv, original).unwrap();
+
+    let now = Local::now().naive_local();
+    let mut state = model::Session::new(now - Duration::seconds(2));
+    state.date = now.date().to_string();
+    state.start_pending = false;
+    state.start_time = "00:00:00".into();
+    store.save_session(&state).unwrap();
+
+    track_once(&store, false, false).unwrap();
+    assert_eq!(fs::read(&csv).unwrap(), original);
+    assert!(
+        store
+            .session(now, &store.preferences().unwrap())
+            .unwrap()
+            .gross_seconds
+            >= 2.0
+    );
+
+    track_once(&store, false, true).unwrap();
+    assert_eq!(store.days().unwrap().rows.len(), 1);
 }
 
 #[test]
