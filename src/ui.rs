@@ -1147,17 +1147,26 @@ impl App {
         projects.sort_by(|first, second| second.1.total_cmp(&first.1).then(first.0.cmp(&second.0)));
         let count = items.len();
         let hours: f64 = items.iter().map(|entry| entry.stunden).sum();
-        ui.columns(3, |columns| {
+        let total_hours: f64 = self.entries.iter().map(|entry| entry.stunden).sum();
+        ui.columns(4, |columns| {
             metric(
                 &mut columns[0],
                 paint,
-                "Gebuchte Zeit",
-                &format!("{} h", comma(hours)),
-                "Passend zur Suche",
+                "Gesamtstunden",
+                &format!("{} h", comma(total_hours)),
+                "Alle Tätigkeiten",
                 paint.accent,
             );
             metric(
                 &mut columns[1],
+                paint,
+                "Gebuchte Zeit",
+                &format!("{} h", comma(hours)),
+                "Passend zur Suche",
+                paint.text,
+            );
+            metric(
+                &mut columns[2],
                 paint,
                 "Tätigkeiten",
                 &count.to_string(),
@@ -1165,7 +1174,7 @@ impl App {
                 paint.text,
             );
             metric(
-                &mut columns[2],
+                &mut columns[3],
                 paint,
                 "Projekte",
                 &projects.len().to_string(),
