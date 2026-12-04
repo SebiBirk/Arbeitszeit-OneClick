@@ -777,7 +777,7 @@ impl App {
                 WEEKDAYS[day.weekday().num_days_from_monday() as usize],
                 day.format("%d.%m.%Y")
             ),
-            true,
+            false,
         );
         let net = self.net_for(day);
         let (booked_today, remaining_to_book) =
@@ -880,73 +880,78 @@ impl App {
             );
         });
         ui.add_space(6.0);
-        ui.columns(2, |columns| {
-            paint.panel().show(&mut columns[0], |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_min_height(192.0);
-                let week = week_start(day);
-                let values: Vec<_> = (0..7)
-                    .map(|offset| self.net_for(week + Duration::days(offset)))
-                    .collect();
-                ui.label(RichText::new("Diese Woche").size(19.0).strong());
-                ui.label(paint.subdued(&format!(
-                    "{} / {} h",
-                    hours_text(values.iter().sum()),
-                    comma(self.settings.week_target_hours)
-                )));
-                week_chart(
-                    ui,
-                    paint,
-                    &values,
-                    day.weekday().num_days_from_monday() as usize,
-                    self.settings.week_target_hours / 5.0,
-                );
-            });
-            paint.panel().show(&mut columns[1], |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_min_height(192.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Tätigkeiten heute").size(19.0).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.link("Alle anzeigen").clicked() {
-                            self.page = Page::Projects;
-                        }
-                    });
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(paint.subdued("Heute gebucht"));
-                        ui.label(RichText::new(hours_text(booked_today)).size(21.0).strong());
-                    });
-                    ui.add_space(12.0);
-                    ui.vertical(|ui| {
-                        ui.label(paint.subdued("Noch einzutragen"));
-                        ui.label(
-                            RichText::new(hours_text(remaining_to_book))
-                                .size(21.0)
-                                .strong()
-                                .color(paint.accent),
-                        );
-                    });
-                });
-                let items: Vec<_> = self
-                    .entries
-                    .iter()
-                    .rev()
-                    .filter(|entry| date(&entry.datum) == Some(day))
-                    .take(4)
-                    .cloned()
-                    .collect();
-                if items.is_empty() {
-                    ui.add_space(12.0);
-                    ui.label(paint.subdued("Für heute sind noch keine Tätigkeiten erfasst."));
-                }
-                for entry in items {
-                    if activity_row(ui, paint, &entry, false) {
-                        self.edit_activity(&entry);
+        paint.panel().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Tätigkeiten heute").size(23.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(paint.button("+ Tätigkeit")).clicked() {
+                        self.start_activity(day);
                     }
+                    if ui.link("Alle anzeigen").clicked() {
+                        self.page = Page::Projects;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.columns(2, |columns| {
+                for (column, label, seconds, color) in [
+                    (0, "Heute gebucht", booked_today, paint.text),
+                    (1, "Noch einzutragen", remaining_to_book, paint.accent),
+                ] {
+                    Frame::new()
+                        .fill(paint.inset)
+                        .corner_radius(10)
+                        .inner_margin(12)
+                        .show(&mut columns[column], |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(paint.subdued(label));
+                            ui.label(
+                                RichText::new(hours_text(seconds))
+                                    .size(26.0)
+                                    .strong()
+                                    .color(color),
+                            );
+                        });
                 }
             });
+            ui.add_space(6.0);
+            let items: Vec<_> = self
+                .entries
+                .iter()
+                .rev()
+                .filter(|entry| date(&entry.datum) == Some(day))
+                .cloned()
+                .collect();
+            if items.is_empty() {
+                ui.label(paint.subdued("Für heute sind noch keine Tätigkeiten erfasst."));
+            }
+            for entry in items {
+                if activity_row(ui, paint, &entry, false) {
+                    self.edit_activity(&entry);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        paint.panel().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let week = week_start(day);
+            let values: Vec<_> = (0..7)
+                .map(|offset| self.net_for(week + Duration::days(offset)))
+                .collect();
+            ui.label(RichText::new("Diese Woche").size(19.0).strong());
+            ui.label(paint.subdued(&format!(
+                "{} / {} h",
+                hours_text(values.iter().sum()),
+                comma(self.settings.week_target_hours)
+            )));
+            week_chart(
+                ui,
+                paint,
+                &values,
+                day.weekday().num_days_from_monday() as usize,
+                self.settings.week_target_hours / 5.0,
+            );
         });
     }
 
@@ -1437,21 +1442,23 @@ impl App {
             .open(&mut visible)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
-            .resizable(false)
-            .default_width(430.0)
+            .default_width(610.0)
+            .min_width(410.0)
+            .vscroll(true)
             .show(ctx, |ui| {
                 ui.label("Beschreibung");
                 ui.add(
                     egui::TextEdit::multiline(&mut self.activity.description)
-                        .desired_rows(3)
-                        .desired_width(410.0),
+                        .desired_rows(7)
+                        .desired_width(ui.available_width()),
                 );
+                ui.add_space(6.0);
                 ui.label("Projekt");
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.activity.project)
                             .hint_text("Projektname oder Projektnummer")
-                            .desired_width(243.0),
+                            .desired_width((ui.available_width() - 150.0).max(145.0)),
                     );
                     ui.add_enabled_ui(!self.activity.available_projects.is_empty(), |ui| {
                         egui::ComboBox::from_id_salt("activity-project")
@@ -2023,10 +2030,10 @@ fn activity_row(ui: &mut egui::Ui, paint: Paint, entry: &Entry, show_date: bool)
     let mut edit = false;
     ui.separator();
     ui.horizontal(|ui| {
-        let size = (ui.available_width() - 107.0).max(60.0);
+        let size = (ui.available_width() - 148.0).max(60.0);
         ui.allocate_ui_with_layout(Vec2::new(size, 37.0), Layout::top_down(Align::Min), |ui| {
-            ui.add(egui::Label::new(RichText::new(&entry.beschreibung).strong()).truncate())
-                .on_hover_text(&entry.beschreibung);
+            ui.set_width(size);
+            ui.add(egui::Label::new(RichText::new(&entry.beschreibung).strong()).wrap());
             let mut context = if entry.projekt.is_empty() {
                 "Ohne Projekt".into()
             } else {
@@ -2039,7 +2046,7 @@ fn activity_row(ui: &mut egui::Ui, paint: Paint, entry: &Entry, show_date: bool)
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             edit = ui
-                .small_button("Bearb.")
+                .small_button("Bearbeiten")
                 .on_hover_text("Tätigkeit bearbeiten")
                 .clicked();
             ui.label(RichText::new(format!("{} h", comma(entry.stunden))).color(paint.accent));
