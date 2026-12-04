@@ -411,6 +411,19 @@ pub struct Entry {
     pub beschreibung: String,
 }
 
+pub fn daily_activity_balance(entries: &[Entry], day: NaiveDate, net_seconds: i64) -> (i64, i64) {
+    let booked_hours: f64 = entries
+        .iter()
+        .filter(|entry| date(&entry.datum) == Some(day))
+        .map(|entry| entry.stunden)
+        .sum();
+    let booked_seconds = (booked_hours * 3600.0).round() as i64;
+    (
+        booked_seconds,
+        net_seconds.saturating_sub(booked_seconds).max(0),
+    )
+}
+
 fn measure(
     state: &mut Session,
     from: NaiveDateTime,

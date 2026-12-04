@@ -11,6 +11,37 @@ fn at(value: &str) -> NaiveDateTime {
 }
 
 #[test]
+fn daily_activity_balance_counts_all_entries_for_the_selected_day() {
+    let day = model::date("2026-12-04").unwrap();
+    let entry = |date: &str, hours| model::Entry {
+        id: String::new(),
+        datum: date.into(),
+        erfasst_am: String::new(),
+        stunden: hours,
+        projekt: String::new(),
+        beschreibung: String::new(),
+    };
+    let entries = [
+        entry("2026-12-03", 8.0),
+        entry("2026-12-04", 0.25),
+        entry("04.12.2026", 0.5),
+        entry("2026-12-04", 0.75),
+        entry("2026-12-04", 1.0),
+        entry("2026-12-04", 1.5),
+        entry("2026-12-05", 7.0),
+    ];
+    assert_eq!(
+        model::daily_activity_balance(&entries, day, 19_800),
+        (14_400, 5_400)
+    );
+    assert_eq!(
+        model::daily_activity_balance(&entries, day, 10_800),
+        (14_400, 0)
+    );
+    assert_eq!(model::daily_activity_balance(&[], day, 5_400), (0, 5_400));
+}
+
+#[test]
 fn activity_project_choices_use_current_projects_from_todos() {
     use crate::todos::ListKind;
     let directory = tempfile::tempdir().unwrap();

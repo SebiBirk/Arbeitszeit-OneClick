@@ -780,6 +780,8 @@ impl App {
             true,
         );
         let net = self.net_for(day);
+        let (booked_today, remaining_to_book) =
+            crate::model::daily_activity_balance(&self.entries, day, net);
         let target = self.settings.target();
         let remaining = (target - net).max(0);
         let pause_active = self.state.manual_pause_active;
@@ -909,6 +911,22 @@ impl App {
                         if ui.link("Alle anzeigen").clicked() {
                             self.page = Page::Projects;
                         }
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(paint.subdued("Heute gebucht"));
+                        ui.label(RichText::new(hours_text(booked_today)).size(21.0).strong());
+                    });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.label(paint.subdued("Noch einzutragen"));
+                        ui.label(
+                            RichText::new(hours_text(remaining_to_book))
+                                .size(21.0)
+                                .strong()
+                                .color(paint.accent),
+                        );
                     });
                 });
                 let items: Vec<_> = self
