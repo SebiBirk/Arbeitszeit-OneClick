@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "arbeitszeit"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "chrono",
  "csv",

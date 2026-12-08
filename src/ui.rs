@@ -127,6 +127,160 @@ struct ActivityForm {
     delete: bool,
 }
 
+impl ActivityForm {
+    fn show(
+        &mut self,
+        ctx: &egui::Context,
+        paint: Paint,
+        warning: Option<&str>,
+    ) -> (bool, Option<bool>) {
+        let mut visible = true;
+        let mut action = None;
+        let title = if self.id.is_some() {
+            "Tätigkeit bearbeiten"
+        } else {
+            "Tätigkeit erfassen"
+        };
+        let style = ctx.style();
+        let frame = Frame::window(&style);
+        let bounds = ctx.content_rect().shrink(12.0);
+        let title_height = ctx
+            .fonts_mut(|fonts| fonts.row_height(&egui::TextStyle::Heading.resolve(&style)))
+            .max(style.spacing.interact_size.y);
+        let max_size = (bounds.size()
+            - frame.total_margin().sum()
+            - egui::vec2(
+                0.0,
+                title_height + frame.inner_margin.sum().y + frame.stroke.width,
+            ))
+        .max(Vec2::ZERO);
+        egui::Window::new(title)
+            .id(egui::Id::new("activity-editor"))
+            .open(&mut visible)
+            .frame(frame)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .constrain_to(bounds)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .default_size(egui::vec2(610.0, 360.0).min(max_size))
+            .min_size(egui::vec2(280.0, 120.0).min(max_size))
+            .max_size(max_size)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                ui.label("Beschreibung");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.description)
+                        .desired_rows(7)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(6.0);
+                ui.label("Projekt");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.project)
+                        .hint_text("Projektname oder Projektnummer")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_enabled_ui(!self.available_projects.is_empty(), |ui| {
+                    egui::ComboBox::from_id_salt("activity-project")
+                        .selected_text("Projekt auswählen")
+                        .height(230.0)
+                        .show_ui(ui, |ui| {
+                            for name in &self.available_projects {
+                                if ui.selectable_label(&self.project == name, name).clicked() {
+                                    self.project.clone_from(name);
+                                    ui.close();
+                                }
+                            }
+                        });
+                })
+                .response
+                .on_disabled_hover_text("Unter Aufgaben ein Projekt anlegen.");
+                if let Some(error) = &self.project_load_error {
+                    ui.label(
+                        RichText::new(format!("Projektauswahl nicht verfügbar: {error}"))
+                            .color(paint.warning),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Datum");
+                        ui.add(egui::TextEdit::singleline(&mut self.day).desired_width(98.0));
+                    });
+                    ui.vertical(|ui| {
+                        ui.label("Stunden");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.hours)
+                                .hint_text("z. B. 1,5")
+                                .desired_width(90.0),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(paint.button("Speichern")).clicked() {
+                        action = Some(false);
+                    }
+                    if self.id.is_some() {
+                        if self.delete {
+                            if ui
+                                .button(RichText::new("Löschen bestätigen").color(paint.warning))
+                                .clicked()
+                            {
+                                action = Some(true);
+                            }
+                        } else if ui.button("Löschen").clicked() {
+                            self.delete = true;
+                        }
+                    }
+                });
+                if let Some(message) = warning {
+                    ui.label(RichText::new(message).color(paint.warning));
+                }
+            });
+        (visible, action)
+    }
+}
+
+#[cfg(test)]
+mod activity_dialog_tests {
+    use super::*;
+
+    #[test]
+    fn activity_dialog_stays_inside_the_viewport_without_growing() {
+        let ctx = egui::Context::default();
+        let mut form = ActivityForm {
+            available_projects: vec!["Projekt mit einem längeren Namen".into()],
+            ..ActivityForm::default()
+        };
+        for (size, scale, editing) in [
+            (egui::vec2(1120.0, 780.0), 1.25, false),
+            (egui::vec2(450.0, 300.0), 2.0, true),
+        ] {
+            form.id = editing.then(|| "activity".into());
+            let viewport = Rect::from_min_size(Pos2::ZERO, size);
+            for _ in 0..40 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let _ = ctx.run(input, |ctx| {
+                    assert_eq!(form.show(ctx, Paint::new(true), None), (true, None));
+                });
+            }
+            let rect = ctx
+                .memory(|memory| memory.area_rect(egui::Id::new("activity-editor")))
+                .expect("activity dialog was rendered");
+            assert!(viewport.shrink(8.0).contains_rect(rect), "{rect:?}");
+            assert!(rect.width() <= 650.0, "{rect:?}");
+        }
+    }
+}
+
 struct PauseForm {
     key: String,
     start: String,
@@ -1431,98 +1585,11 @@ impl App {
             return;
         }
         let paint = self.paint();
-        let mut visible = true;
-        let mut action = None;
-        let title = if self.activity.id.is_some() {
-            "Tätigkeit bearbeiten"
-        } else {
-            "Tätigkeit erfassen"
-        };
-        egui::Window::new(title)
-            .open(&mut visible)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .collapsible(false)
-            .default_width(610.0)
-            .min_width(410.0)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                ui.label("Beschreibung");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.activity.description)
-                        .desired_rows(7)
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(6.0);
-                ui.label("Projekt");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.activity.project)
-                            .hint_text("Projektname oder Projektnummer")
-                            .desired_width((ui.available_width() - 150.0).max(145.0)),
-                    );
-                    ui.add_enabled_ui(!self.activity.available_projects.is_empty(), |ui| {
-                        egui::ComboBox::from_id_salt("activity-project")
-                            .selected_text("Projekt auswählen")
-                            .height(230.0)
-                            .show_ui(ui, |ui| {
-                                for name in &self.activity.available_projects {
-                                    if ui
-                                        .selectable_label(&self.activity.project == name, name)
-                                        .clicked()
-                                    {
-                                        self.activity.project.clone_from(name);
-                                        ui.close();
-                                    }
-                                }
-                            });
-                    })
-                    .response
-                    .on_disabled_hover_text("Unter Aufgaben ein Projekt anlegen.");
-                });
-                if let Some(error) = &self.activity.project_load_error {
-                    ui.label(
-                        RichText::new(format!("Projektauswahl nicht verfügbar: {error}"))
-                            .color(paint.warning),
-                    );
-                }
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label("Datum");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.activity.day).desired_width(98.0),
-                        );
-                    });
-                    ui.vertical(|ui| {
-                        ui.label("Stunden");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.activity.hours)
-                                .hint_text("z. B. 1,5")
-                                .desired_width(90.0),
-                        );
-                    });
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.add(paint.button("Speichern")).clicked() {
-                        action = Some(false);
-                    }
-                    if self.activity.id.is_some() {
-                        if self.activity.delete {
-                            if ui
-                                .button(RichText::new("Löschen bestätigen").color(paint.warning))
-                                .clicked()
-                            {
-                                action = Some(true);
-                            }
-                        } else if ui.button("Löschen").clicked() {
-                            self.activity.delete = true;
-                        }
-                    }
-                });
-                if let Some((message, true)) = &self.message {
-                    ui.label(RichText::new(message).color(paint.warning));
-                }
-            });
+        let warning = self
+            .message
+            .as_ref()
+            .and_then(|(text, error)| (*error).then_some(text.as_str()));
+        let (mut visible, action) = self.activity.show(ctx, paint, warning);
         if let Some(delete) = action {
             let result = self.save_activity(delete);
             visible = result.is_err();
