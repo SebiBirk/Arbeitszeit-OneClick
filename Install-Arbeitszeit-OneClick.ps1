@@ -139,7 +139,6 @@ try {
 
     & powershell.exe `
         -NoProfile `
-        -ExecutionPolicy RemoteSigned `
         -File $installer `
         -InstallDir $InstallDir `
         -Quiet

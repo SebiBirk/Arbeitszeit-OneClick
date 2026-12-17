@@ -1,9 +1,10 @@
 use crate::{
+    event_log,
     model::{
         Entry, PauseWindow, Preferences, Session, advance, clock, comma, date, decimal, duration,
         duration_seconds, stamp, time,
     },
-    platform,
+    paths, platform,
     store::{Result, Row, Store, atomic_write, field, session_from_row},
 };
 use chrono::{Datelike, Duration, Local, NaiveDate};
@@ -11,7 +12,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Pos2, Rect, RichText, Sense,
     Stroke, StrokeKind, Vec2,
 };
-use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::mpsc, time::Instant};
+use std::{collections::BTreeMap, io, sync::mpsc, time::Instant};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
@@ -331,8 +332,6 @@ struct App {
     tray: Option<TrayIcon>,
     tray_actions: Option<mpsc::Receiver<TrayAction>>,
     exiting: bool,
-    snapshot: Option<PathBuf>,
-    snapshot_frame: u8,
     shown: bool,
 }
 
@@ -418,12 +417,7 @@ fn setup_tray(ctx: &egui::Context) -> Result<(TrayIcon, mpsc::Receiver<TrayActio
     Ok((tray, receiver))
 }
 
-pub fn launch(
-    store: Store,
-    snapshot: Option<PathBuf>,
-    minimized: bool,
-    installed: bool,
-) -> Result<()> {
+pub fn launch(store: Store, minimized: bool, installed: bool) -> Result<()> {
     let settings = store.preferences()?;
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 780.0])
@@ -472,21 +466,17 @@ pub fn launch(
                 tray: None,
                 tray_actions: None,
                 exiting: false,
-                snapshot,
-                snapshot_frame: 0,
                 shown: !minimized,
             };
-            if app.snapshot.is_none() {
-                platform::start_tracker(app.store.path(), installed)?;
-                if let Ok((tray, receiver)) = setup_tray(&creation.egui_ctx) {
-                    app.tray = Some(tray);
-                    app.tray_actions = Some(receiver);
-                } else if minimized {
-                    app.shown = true;
-                    creation
-                        .egui_ctx
-                        .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                }
+            platform::start_tracker(app.store.path(), installed)?;
+            if let Ok((tray, receiver)) = setup_tray(&creation.egui_ctx) {
+                app.tray = Some(tray);
+                app.tray_actions = Some(receiver);
+            } else if minimized {
+                app.shown = true;
+                creation
+                    .egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
             app.style(&creation.egui_ctx);
             app.refresh();
@@ -561,7 +551,8 @@ impl App {
                     .filter_map(|row| date(field(&row, "Datum")).map(|day| (day, row)))
                     .collect();
                 self.entries = entries;
-                self.health = fs::read_to_string(self.store.path().join("rust-tracker-error.txt"))
+                self.health = paths::read(&self.store.path().join("rust-tracker-error.txt"))
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .unwrap_or_default();
             }
             Err(error) => self.health = error.to_string(),
@@ -643,7 +634,7 @@ impl App {
         }
         self.store.save_entries(&entries)?;
         // The tracker will retry exports if another program has the CSV open.
-        let _ = self.store.export_entries_if_needed(&entries);
+        let _ = self.store.export_entries_if_needed();
         Ok(())
     }
 
@@ -1527,13 +1518,29 @@ impl App {
                 "Fenster im Vordergrund halten",
             );
             let mut autostart = self.autostart;
+            let allowed = platform::autostart_allowed();
             if ui
-                .checkbox(&mut autostart, "Arbeitszeit bei Windows-Anmeldung starten")
+                .add_enabled(
+                    allowed,
+                    egui::Checkbox::new(
+                        &mut autostart,
+                        "Arbeitszeit bei Windows-Anmeldung starten",
+                    ),
+                )
                 .changed()
             {
                 let result = platform::set_autostart(self.store.path(), autostart, self.installed);
                 if result.is_ok() {
                     self.autostart = autostart;
+                    event_log::record(
+                        &self.store,
+                        "ui",
+                        if autostart {
+                            "autostart_enabled"
+                        } else {
+                            "autostart_disabled"
+                        },
+                    );
                 }
                 self.result(result, "Autostart aktualisiert");
             }
@@ -1565,6 +1572,7 @@ impl App {
                 self.store.save_preferences(&self.draft)
             })();
             if result.is_ok() {
+                event_log::record(&self.store, "ui", "configuration_saved");
                 self.settings = self.draft.clone();
                 self.style(ui.ctx());
                 ui.ctx()
@@ -1729,7 +1737,7 @@ impl App {
     fn export_report(&self, start: NaiveDate, end: NaiveDate, title: &str) -> Result<()> {
         use std::io::Write as _;
         let reports = self.store.path().join("reports");
-        fs::create_dir_all(&reports)?;
+        let reports = paths::directory(&reports, true)?;
         let path = reports.join(format!("Arbeitszeit-{start}-{end}.html"));
         let html = crate::report::render(
             start,
@@ -1821,42 +1829,6 @@ impl eframe::App for App {
         self.activity_dialog(ctx);
         self.todos.dialog(ctx, paint, &self.store);
         self.day_dialog(ctx);
-        if let Some(path) = &self.snapshot {
-            if self.snapshot_frame < 4 {
-                self.snapshot_frame += 1;
-                if self.snapshot_frame == 4 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
-                        egui::UserData::default(),
-                    ));
-                }
-                ctx.request_repaint();
-            } else if let Some(image) = ctx.input(|input| {
-                input.events.iter().find_map(|event| {
-                    if let egui::Event::Screenshot { image, .. } = event {
-                        Some(image.clone())
-                    } else {
-                        None
-                    }
-                })
-            }) {
-                let bytes: Vec<_> = image
-                    .pixels
-                    .iter()
-                    .flat_map(|pixel| pixel.to_array())
-                    .collect();
-                if let Err(error) = image::save_buffer(
-                    path,
-                    &bytes,
-                    image.width() as u32,
-                    image.height() as u32,
-                    image::ColorType::Rgba8,
-                ) {
-                    eprintln!("{error}");
-                }
-                self.exiting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
     }
 }
 

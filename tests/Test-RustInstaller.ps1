@@ -31,7 +31,7 @@ function Set-TestProfile {
 
 function Invoke-TestSetup {
     param([string]$Folder, [switch]$ExpectFailure)
-    $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installerPath, "-NoDesktopShortcut")
+    $arguments = @("-NoProfile", "-File", $installerPath, "-NoDesktopShortcut")
     if ($Folder) { $arguments += @("-DataDir", $Folder) }
     & powershell.exe @arguments
     if ($ExpectFailure) {
@@ -96,7 +96,7 @@ try {
         $scriptName = if ($index -eq 0) { "Arbeitszeit.ps1" } else { "ArbeitszeitAnzeige.ps1" }
         $source = Join-Path $legacyScripts $scriptName
         'param([string]$BaseDir); Start-Sleep -Seconds 90' | Set-Content -LiteralPath $source -Encoding UTF8
-        $arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $source + '" -BaseDir "' + $fixtureDir + '"'
+        $arguments = '-NoProfile -WindowStyle Hidden -File "' + $source + '" -BaseDir "' + $fixtureDir + '"'
         $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME "powershell.exe") -Argument $arguments
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
         Register-ScheduledTask -TaskName $taskNames[$index] -TaskPath $taskDirectory -Action $action -Trigger $trigger -User $account | Out-Null

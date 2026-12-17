@@ -140,7 +140,6 @@ Remove-Item -LiteralPath (Join-Path $InstallDir "ArbeitszeitAnzeige.hta") -Force
 
 & powershell.exe `
     -NoProfile `
-    -ExecutionPolicy RemoteSigned `
     -File $taskInstaller `
     -TrackerExecute $trackerExe `
     -TrackerArgument ('-BaseDir "' + $InstallDir + '"') `

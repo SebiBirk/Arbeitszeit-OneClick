@@ -1,10 +1,13 @@
-use crate::model::{
-    Entry, Pause, Preferences, Session, clock, comma, date, decimal, duration, duration_seconds,
-    pause_column, time,
-};
 use crate::todos::Todos;
+use crate::{
+    model::{
+        Entry, Pause, Preferences, Session, clock, comma, date, decimal, duration,
+        duration_seconds, pause_column, time,
+    },
+    paths,
+};
 use chrono::{NaiveDate, NaiveDateTime};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
     fs,
@@ -22,6 +25,7 @@ const ENTRIES: &str = "taetigkeiten.json";
 const SETTINGS: &str = "settings.json";
 const STATE: &str = "state.json";
 const TODOS: &str = "todos.json";
+const CSV_TEXT_MARKER: &str = "_Arbeitszeit_CsvTextV1:";
 const ENTRY_COLUMNS: [&str; 6] = [
     "Id",
     "Datum",
@@ -54,7 +58,7 @@ pub fn field<'a>(row: &'a Row, name: &str) -> &'a str {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    match fs::read(path) {
+    match paths::read(path) {
         Ok(bytes) => {
             let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
             serde_json::from_slice(bytes)
@@ -66,13 +70,45 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
+pub fn managed_data_dir() -> Result<PathBuf> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct PreviousInstallation {
+        data_dir: PathBuf,
+    }
+
+    let local = crate::platform::local_app_data()?;
+    let previous = local.join("Programs").join("Arbeitszeit");
+    if previous.is_dir()
+        && let Some(previous) =
+            read_json::<PreviousInstallation>(&previous.join("installation.json"))?
+    {
+        // This is a per-user configuration. Windows Installer never reads it.
+        return Ok(paths::directory(&previous.data_dir, false)?);
+    }
+    let default = local.join("Arbeitszeit");
+    let portable = local.join("Arbeitszeit-Rust");
+    if ![DAYS, ACTIVITIES, ENTRIES, SETTINGS, STATE, TODOS]
+        .iter()
+        .any(|name| default.join(name).exists())
+        && [DAYS, ACTIVITIES, ENTRIES, SETTINGS, STATE, TODOS]
+            .iter()
+            .any(|name| portable.join(name).exists())
+    {
+        return Ok(portable);
+    }
+    Ok(default)
+}
+
 pub fn atomic_write(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
+    let _parents = paths::file_path(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Zielordner fehlt"))?;
     let mut temporary = NamedTempFile::new_in(parent)?;
     write(temporary.as_file_mut())?;
     temporary.as_file().sync_all()?;
+    paths::file_path(path)?;
     temporary.persist(path).map_err(|error| {
         io::Error::new(
             error.error.kind(),
@@ -82,13 +118,21 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>
     Ok(())
 }
 
+pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
+    match paths::read(path) {
+        Ok(previous) if previous == bytes => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    atomic_write(path, |file| Ok(file.write_all(bytes)?))
+}
+
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    atomic_write(path, |file| {
-        // Windows PowerShell 5.1 needs the BOM to decode non-ASCII text as UTF-8.
-        file.write_all(&[0xEF, 0xBB, 0xBF])?;
-        serde_json::to_writer_pretty(file, value)?;
-        Ok(())
-    })
+    // Windows PowerShell 5.1 needs the BOM to decode non-ASCII text as UTF-8.
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    serde_json::to_writer_pretty(&mut bytes, value)?;
+    write_if_changed(path, &bytes)
 }
 
 #[derive(Default)]
@@ -97,9 +141,55 @@ pub struct Table {
     pub rows: Vec<Row>,
 }
 
+fn spreadsheet_text(value: &str) -> bool {
+    let first = value.chars().next();
+    let content = value.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if matches!(first, Some('\t' | '\r' | '\n')) {
+        return true;
+    }
+    match content.chars().next() {
+        Some('-') if content == value => !content
+            .replace(',', ".")
+            .parse::<f64>()
+            .is_ok_and(f64::is_finite),
+        Some('=' | '+' | '-' | '@' | '＝' | '＋' | '－' | '＠') => true,
+        _ => false,
+    }
+}
+
+fn encode_csv(values: impl IntoIterator<Item = String>) -> (Vec<String>, String) {
+    let mut escaped = Vec::new();
+    let values = values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            if spreadsheet_text(&value) {
+                escaped.push(index.to_string());
+                format!("'{value}")
+            } else {
+                value
+            }
+        })
+        .collect();
+    (values, escaped.join(","))
+}
+
+fn decode_csv(values: &mut [String], escaped: &str) -> Result<()> {
+    for index in escaped.split(',').filter(|index| !index.is_empty()) {
+        let value = values
+            .get_mut(index.parse::<usize>()?)
+            .ok_or("Ungültige CSV-Textmarkierung.")?;
+        if !value.starts_with('\'') {
+            return Err("Ungültige CSV-Textmarkierung.".into());
+        }
+        value.remove(0);
+    }
+    Ok(())
+}
+
 impl Table {
     pub fn read(path: &Path) -> Result<Self> {
-        let file = match fs::File::open(path) {
+        let file = match paths::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error.into()),
@@ -108,43 +198,62 @@ impl Table {
             .delimiter(b';')
             .flexible(true)
             .from_reader(file);
-        let headers: Vec<String> = reader.headers()?.iter().map(str::to_owned).collect();
+        let mut headers: Vec<String> = reader.headers()?.iter().map(str::to_owned).collect();
+        let encoded = headers
+            .last()
+            .is_some_and(|last| last.starts_with(CSV_TEXT_MARKER));
+        if encoded {
+            let marker = headers.pop().expect("marker header exists");
+            decode_csv(&mut headers, &marker[CSV_TEXT_MARKER.len()..])?;
+        }
         let mut rows = Vec::new();
         for result in reader.records() {
             let row = result?;
-            if row.len() > headers.len() {
+            let mut cells: Vec<String> = row.iter().map(str::to_owned).collect();
+            if encoded && cells.len() == headers.len() + 1 {
+                let marker = cells.pop().expect("marker cell exists");
+                decode_csv(&mut cells, &marker)?;
+            } else if encoded || cells.len() > headers.len() {
                 return Err(io::Error::other(format!(
                     "{} enthält eine Zeile ohne passende Spalten.",
                     path.display()
                 ))
                 .into());
             }
-            rows.push(
-                headers
-                    .iter()
-                    .cloned()
-                    .zip(row.iter().map(str::to_owned))
-                    .collect(),
-            );
+            rows.push(headers.iter().cloned().zip(cells).collect());
         }
         Ok(Self { headers, rows })
     }
 
     pub fn write(&self, path: &Path) -> Result<()> {
-        atomic_write(path, |file| {
-            file.write_all(&[0xEF, 0xBB, 0xBF])?;
+        let (mut headers, escaped_headers) = encode_csv(self.headers.iter().cloned());
+        let rows: Vec<_> = self
+            .rows
+            .iter()
+            .map(|row| encode_csv(self.headers.iter().map(|name| field(row, name).to_owned())))
+            .collect();
+        let encoded =
+            !escaped_headers.is_empty() || rows.iter().any(|(_, escaped)| !escaped.is_empty());
+        if encoded {
+            headers.push(format!("{CSV_TEXT_MARKER}{escaped_headers}"));
+        }
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        {
             let mut writer = csv::WriterBuilder::new()
                 .delimiter(b';')
                 .quote_style(csv::QuoteStyle::Always)
                 .terminator(csv::Terminator::CRLF)
-                .from_writer(file);
-            writer.write_record(&self.headers)?;
-            for row in &self.rows {
-                writer.write_record(self.headers.iter().map(|name| field(row, name)))?;
+                .from_writer(&mut bytes);
+            writer.write_record(headers)?;
+            for (mut cells, escaped) in rows {
+                if encoded {
+                    cells.push(escaped);
+                }
+                writer.write_record(cells)?;
             }
             writer.flush()?;
-            Ok(())
-        })
+        }
+        write_if_changed(path, &bytes)
     }
 
     pub fn add_column(&mut self, name: &str) {
@@ -156,18 +265,19 @@ impl Table {
 
 #[derive(Clone)]
 pub struct Store {
-    pub dir: PathBuf,
+    dir: PathBuf,
 }
 
 impl Store {
     pub fn new(dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&dir)?;
+        let dir = paths::directory(&dir, true)?;
         Ok(Self {
             dir: dir.canonicalize()?,
         })
     }
 
     pub fn bootstrap(&self, source: &Path) -> Result<usize> {
+        let source = paths::directory(source, false)?;
         if [DAYS, ACTIVITIES, ENTRIES, SETTINGS, STATE, TODOS]
             .iter()
             .any(|name| self.dir.join(name).exists())
@@ -189,7 +299,7 @@ impl Store {
         })?;
         let mut files = Vec::new();
         for name in [DAYS, ACTIVITIES, ENTRIES, SETTINGS, STATE, TODOS] {
-            match fs::read(source.join(name)) {
+            match paths::read(&source.join(name)) {
                 Ok(bytes) => files.push((name, bytes)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -245,6 +355,22 @@ impl Store {
         Table::read(&self.dir.join(DAYS))
     }
 
+    pub fn protect_existing_csv(&self) -> Result<()> {
+        for name in [DAYS, ACTIVITIES] {
+            let path = self.dir.join(name);
+            let table = Table::read(&path)?;
+            if table.headers.iter().any(|header| spreadsheet_text(header))
+                || table
+                    .rows
+                    .iter()
+                    .any(|row| row.values().any(|value| spreadsheet_text(value)))
+            {
+                table.write(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn entries(&self) -> Result<Vec<Entry>> {
         let path = self.dir.join(ENTRIES);
         if let Some(json) = read_json::<serde_json::Value>(&path)? {
@@ -282,18 +408,23 @@ impl Store {
         write_json(&self.dir.join(ENTRIES), &entries)
     }
 
-    pub fn export_entries_if_needed(&self, entries: &[Entry]) -> Result<()> {
+    pub fn export_entries_if_needed(&self) -> Result<()> {
         let json = self.dir.join(ENTRIES);
         let csv = self.dir.join(ACTIVITIES);
-        let Ok(updated) = fs::metadata(json).and_then(|item| item.modified()) else {
-            return Ok(());
+        let updated = match paths::open(&json) {
+            Ok(file) => file.metadata()?.modified()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
         };
-        if fs::metadata(&csv)
+        paths::file_path(&csv)?;
+        if paths::open(&csv)
+            .and_then(|file| file.metadata())
             .and_then(|item| item.modified())
             .is_ok_and(|written| written >= updated)
         {
             return Ok(());
         }
+        let entries = self.entries()?;
         let mut ordered: Vec<_> = entries.iter().collect();
         ordered.sort_by_key(|entry| (&entry.datum, &entry.erfasst_am));
         Table {

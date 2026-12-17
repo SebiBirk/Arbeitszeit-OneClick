@@ -1,0 +1,37 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Arbeitszeit" Manufacturer="Arbeitszeit-OneClick" Version="$(var.Version)"
+           UpgradeCode="81A596F1-54B4-438A-A6FF-D8F03125969A"
+           Scope="perMachine" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Arbeitszeit is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="MSIDISABLERMRESTART" Value="1" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Icon Id="ArbeitszeitIcon" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="ArbeitszeitIcon" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="ArbeitszeitProgramDirectory" Name="Arbeitszeit">
+        <Component Id="Program" Guid="A04E8529-54C9-4ACA-8944-AA47AE61E24B">
+          <File Id="ArbeitszeitExe" Source="$(var.Executable)" Name="arbeitszeit.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="ThirdPartyNotices" Guid="1153C3AF-36C8-4525-BDC0-C3B79D7206AF">
+          <File Id="ThirdPartyNoticesFile" Source="$(var.Notices)" Name="THIRD-PARTY-NOTICES.txt" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="59B4E2EB-424A-4C3A-8E42-3D24E41B097A">
+        <Shortcut Id="StartArbeitszeit" Name="Arbeitszeit" Target="[#ArbeitszeitExe]"
+                  Arguments="--managed" WorkingDirectory="ArbeitszeitProgramDirectory"
+                  Icon="ArbeitszeitIcon" />
+        <RegistryValue Root="HKMU" Key="Software\Arbeitszeit\Installer" Name="Version"
+                       Type="string" Value="[ProductVersion]" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="Application" Title="Arbeitszeit" Level="1">
+      <ComponentRef Id="Program" />
+      <ComponentRef Id="ThirdPartyNotices" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Package>
+</Wix>

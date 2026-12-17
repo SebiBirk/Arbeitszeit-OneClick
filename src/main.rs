@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod event_log;
 mod model;
+mod paths;
 mod platform;
 mod report;
 mod store;
@@ -35,6 +37,7 @@ fn track_once(store: &Store, resuming: bool, export_today: bool) -> Result<Track
     let changed_day = date(&state.date) != Some(now.date());
     let recover_today = resuming && changed_day;
     let waiting_for_start = state.start_pending;
+    let waiting_without_activity = waiting_for_start && state.start_candidate_at.is_empty();
     if resuming {
         state.last_timestamp = stamp(now);
     }
@@ -64,16 +67,22 @@ fn track_once(store: &Store, resuming: bool, export_today: bool) -> Result<Track
     {
         state.extra.insert("RustTargetReached".into(), true.into());
     }
-    store.save_session(&state)?;
+    let still_waiting = waiting_without_activity
+        && state.start_pending
+        && state.start_candidate_at.is_empty()
+        && !state.manual_pause_active;
+    if !still_waiting || changed_day || resuming || export_today {
+        store.save_session(&state)?;
+    }
 
-    let entries = store.entries()?;
-    let activity_export = store.export_entries_if_needed(&entries);
+    let activity_export = store.export_entries_if_needed();
     let mut due: Vec<_> = state.pending_days.iter().collect();
     let started_work = !state.start_pending && (waiting_for_start || changed_day);
     if (export_today || started_work) && (!state.start_pending || !state.note.is_empty()) {
         due.push(&state);
     }
     if !due.is_empty() {
+        let entries = store.entries()?;
         store.write_days(&due, &settings, &entries)?;
         if !state.pending_days.is_empty() {
             state.pending_days.clear();
@@ -90,12 +99,13 @@ fn track(store: &Store, once: bool, shares_legacy_directory: bool) -> Result<()>
     let Some(_tracker) = platform::Mutex::acquire(store.path(), "Tracker", 0)? else {
         return Ok(());
     };
+    let _lifecycle = event_log::Lifecycle::start(store, "tracker");
     let error_file = store.path().join("rust-tracker-error.txt");
     let _legacy_guard = if shares_legacy_directory {
         match platform::legacy_tracker_lock() {
             Ok(guard) => Some(guard),
             Err(error) => {
-                let _ = fs::write(&error_file, error.to_string());
+                event_log::record(store, "tracker", "legacy_tracker_active");
                 return Err(error);
             }
         }
@@ -107,10 +117,14 @@ fn track(store: &Store, once: bool, shares_legacy_directory: bool) -> Result<()>
     let mut resuming = true;
     let mut next_day_export = Instant::now();
     let mut reminders = platform::ReminderNotifier::default();
+    let mut checked_csv = false;
     loop {
-        if !once && stop_file.exists() {
-            fs::remove_file(&stop_file)?;
-            return track_once(store, resuming, true)?.activity_export;
+        if !once {
+            let _parents = paths::file_path(&stop_file)?;
+            if stop_file.is_file() {
+                fs::remove_file(&stop_file)?;
+                return track_once(store, resuming, true)?.activity_export;
+            }
         }
         let export_today = once || Instant::now() >= next_day_export;
         let result = track_once(store, resuming, export_today);
@@ -134,15 +148,30 @@ fn track(store: &Store, once: bool, shares_legacy_directory: bool) -> Result<()>
                 Some(error),
             ),
         };
+        let error = error.or_else(|| {
+            if checked_csv {
+                return None;
+            }
+            let result = platform::data_lock().and_then(|_guard| store.protect_existing_csv());
+            checked_csv = result.is_ok();
+            result.err()
+        });
         if let Some(error) = error {
             let message = error.to_string();
             if last_error != message {
-                let _ = fs::write(&error_file, &message);
+                event_log::record(store, "tracker", "checkpoint_failed");
+                let _ = store::write_if_changed(
+                    &error_file,
+                    "Die Arbeitszeitdaten konnten nicht vollständig gespeichert werden.".as_bytes(),
+                );
                 last_error = message;
             }
         } else {
-            if error_file.exists() {
+            if paths::file_path(&error_file).is_ok() && error_file.is_file() {
                 let _ = fs::remove_file(&error_file);
+            }
+            if !last_error.is_empty() {
+                event_log::record(store, "tracker", "checkpoint_recovered");
             }
             last_error.clear();
         }
@@ -151,14 +180,18 @@ fn track(store: &Store, once: bool, shares_legacy_directory: bool) -> Result<()>
 }
 
 fn run() -> Result<()> {
+    platform::restrict_dll_search()?;
     let mut directory = None;
     let mut import = None;
+    let mut import_only = false;
     let mut tracker = false;
     let mut once = false;
     let mut check = false;
     let mut installed = false;
+    let mut managed = false;
     let mut minimized = false;
-    let mut take_snapshot = None;
+    let mut login = false;
+    let mut stop_tracker = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(argument) = args.next() {
         match argument.to_str() {
@@ -173,28 +206,43 @@ fn run() -> Result<()> {
                 ))
             }
             Some("--tracker") => tracker = true,
+            Some("--import-only") => import_only = true,
             Some("--once") => once = true,
             Some("--check-data") => check = true,
             Some("--installed") => installed = true,
+            Some("--managed") => managed = true,
             Some("--tray") => minimized = true,
-            Some("--snapshot") => {
-                take_snapshot = Some(PathBuf::from(
-                    args.next().ok_or("--snapshot benötigt einen Dateipfad.")?,
-                ))
-            }
+            Some("--login") => login = true,
+            Some("--stop-tracker") => stop_tracker = true,
             _ => {
                 return Err(format!("Unbekanntes Argument: {}", argument.to_string_lossy()).into());
             }
         }
     }
+    if login && !platform::autostart_allowed() {
+        return Ok(());
+    }
+    if import_only && import.is_none() {
+        return Err("--import-only benötigt --import-dir.".into());
+    }
     let default_location = directory.is_none();
-    if installed && default_location {
+    if installed && !managed && default_location {
         return Err("Die installierte Arbeitszeit benötigt ihren Datenordner.".into());
     }
     let store = Store::new(match directory {
         Some(path) => path,
+        None if managed => store::managed_data_dir()?,
         None => platform::default_dir()?,
     })?;
+    installed |= managed;
+    if stop_tracker {
+        if platform::Mutex::acquire(store.path(), "Tracker", 0)?.is_none() {
+            store::atomic_write(&store.path().join("rust-tracker.stop"), |_| Ok(()))?;
+            platform::Mutex::acquire(store.path(), "Tracker", 70_000)?
+                .ok_or("Die Arbeitszeiterfassung wurde noch nicht beendet.")?;
+        }
+        return Ok(());
+    }
     let legacy_directory = [
         "ArbeitszeitTracker.exe",
         "ArbeitszeitAnzeige.exe",
@@ -234,7 +282,11 @@ fn run() -> Result<()> {
                 io::Error::other("Im Quellordner wurden keine Arbeitszeitdaten gefunden.").into(),
             );
         }
-    } else if default_location && !tracker && !once {
+        event_log::record(&store, "data", "import_completed");
+        if import_only {
+            return Ok(());
+        }
+    } else if default_location && !managed && !tracker && !once {
         let _guard = platform::data_lock()?;
         if ![
             "Arbeitszeiten.csv",
@@ -248,7 +300,9 @@ fn run() -> Result<()> {
         .any(|name| store.path().join(name).exists())
             && let Some(source) = platform::legacy_dir()
         {
-            store.bootstrap(&source)?;
+            if store.bootstrap(&source)? > 0 {
+                event_log::record(&store, "data", "import_completed");
+            }
         }
     }
     if tracker || once {
@@ -258,7 +312,12 @@ fn run() -> Result<()> {
     let _gui = platform::Mutex::acquire(store.path(), "Oberflaeche", 0)?.ok_or_else(|| {
         io::Error::other("Die Arbeitszeit-Anzeige für diesen Ordner ist bereits geöffnet.")
     })?;
-    ui::launch(store, take_snapshot, minimized, installed)
+    let _lifecycle = event_log::Lifecycle::start(&store, "ui");
+    let result = ui::launch(store.clone(), minimized || login, installed);
+    if result.is_err() {
+        event_log::record(&store, "ui", "startup_failed");
+    }
+    result
 }
 
 fn main() {
@@ -266,7 +325,15 @@ fn main() {
         if std::env::args_os().any(|value| {
             matches!(
                 value.to_str(),
-                Some("--check-data" | "--once" | "--tracker" | "--snapshot" | "--tray")
+                Some(
+                    "--check-data"
+                        | "--once"
+                        | "--tracker"
+                        | "--stop-tracker"
+                        | "--tray"
+                        | "--login"
+                        | "--import-only"
+                )
             )
         }) {
             eprintln!("{error}");

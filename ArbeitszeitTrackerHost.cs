@@ -25,7 +25,6 @@ internal static class Program
             Environment.CurrentDirectory = baseDir;
 
             InitialSessionState sessionState = InitialSessionState.CreateDefault();
-            sessionState.ExecutionPolicy = Microsoft.PowerShell.ExecutionPolicy.RemoteSigned;
 
             using (Runspace runspace = RunspaceFactory.CreateRunspace(sessionState))
             {

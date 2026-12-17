@@ -429,15 +429,58 @@ fn locked_activity_export_retries_from_json() {
             .unwrap()
             .starts_with(b"\xef\xbb\xbf")
     );
-    assert!(
-        store
-            .export_entries_if_needed(&store.entries().unwrap())
-            .is_err()
-    );
+    assert!(store.export_entries_if_needed().is_err());
     drop(lock);
-    store
-        .export_entries_if_needed(&store.entries().unwrap())
-        .unwrap();
+    store.export_entries_if_needed().unwrap();
     let exported = crate::store::Table::read(&csv).unwrap();
     assert_eq!(field(&exported.rows[0], "Stunden"), "1,75");
+}
+
+#[test]
+fn csv_protects_formula_text_and_round_trips_original_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("export.csv");
+    let table = crate::store::Table {
+        headers: vec!["Notiz".into(), "=AlterSpaltenname".into(), "Stunden".into()],
+        rows: vec![
+            [
+                ("Notiz".into(), "  =Beispiel".into()),
+                ("=AlterSpaltenname".into(), "'=Original".into()),
+                ("Stunden".into(), "-1,25".into()),
+            ]
+            .into_iter()
+            .collect(),
+            [
+                ("Notiz".into(), "\t@Beispiel".into()),
+                ("=AlterSpaltenname".into(), "＋Beispiel".into()),
+                ("Stunden".into(), "1,25".into()),
+            ]
+            .into_iter()
+            .collect(),
+        ],
+    };
+    table.write(&file).unwrap();
+    let bytes = fs::read(&file).unwrap();
+    let csv = String::from_utf8_lossy(&bytes);
+    assert!(csv.contains("\"'=AlterSpaltenname\""));
+    assert!(csv.contains("\"'  =Beispiel\""));
+    assert!(csv.contains("\"'\t@Beispiel\""));
+    assert!(csv.contains("\"'＋Beispiel\""));
+    assert!(csv.contains("\"-1,25\""));
+    let recovered = crate::store::Table::read(&file).unwrap();
+    assert_eq!(recovered.headers, table.headers);
+    assert_eq!(recovered.rows, table.rows);
+    recovered.write(&file).unwrap();
+    assert_eq!(fs::read(file).unwrap(), bytes);
+}
+
+#[test]
+fn data_access_rejects_traversal_and_alternate_streams() {
+    let directory = tempfile::tempdir().unwrap();
+    assert!(Store::new(directory.path().join("nested").join("..")).is_err());
+    assert!(
+        crate::store::atomic_write(&directory.path().join("state.json:stream"), |_| Ok(()))
+            .is_err()
+    );
+    assert!(Store::new(r"\\server\share\Arbeitszeit".into()).is_err());
 }

@@ -298,7 +298,6 @@ try {
     if ((Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash -ne $payloadHash) {
         throw "Die Pruefsumme der EXE stimmt nicht."
     }
-    Unblock-File -LiteralPath $executable
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "Arbeitszeit.ico") -Destination $icon -Force
 
     if (Test-Path -LiteralPath $installFile) {

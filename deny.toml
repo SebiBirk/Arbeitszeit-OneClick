@@ -1,0 +1,25 @@
+[graph]
+targets = ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Maintenance status only. Date and legacy state compatibility depend on Chrono. Reassess before the next release." },
+    { id = "RUSTSEC-2026-0192", reason = "Maintenance status only. eframe renders bundled fonts and has no user font import. Reassess before the next release." },
+]
+
+[licenses]
+private = { ignore = true }
+allow = [
+    "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "ISC",
+    "MIT", "OFL-1.1", "Unicode-3.0", "Unlicense", "Ubuntu-font-1.0", "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

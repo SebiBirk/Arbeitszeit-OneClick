@@ -2,11 +2,11 @@
 
 ## Installieren oder aktualisieren
 
-Das ZIP `Arbeitszeit-OneClick.zip` entpacken und `Arbeitszeit-Setup.cmd` starten. Ein Upgrade nutzt den bisherigen Datenordner und sichert die vorhandenen Daten unter `%LOCALAPPDATA%\Arbeitszeit-Backups`. Das Setup aktualisiert die Verknüpfungen und registriert den Autostart für den aktuellen Benutzer. Nach dem Start der neuen Version entfernt es die Aufgaben und Programmdateien der bisherigen Installation. Die entfernten Dateien und Aufgabendefinitionen werden im Sicherungsordner archiviert. Nach der Installation erscheint Arbeitszeit im Windows-Infobereich.
+Das verifizierte x64-MSI installieren und Arbeitszeit im Startmenü öffnen. Neue Daten liegen unter `%LOCALAPPDATA%\Arbeitszeit`. Für den Wechsel von Version 2.1 das vorhandene Profil sichern, prüfen und umstellen. [Enterprise-Deployment](ENTERPRISE-DEPLOYMENT.md)
 
 ## Portabel ausprobieren
 
-`arbeitszeit.exe` aus `Arbeitszeit-Rust-x64.zip` entpacken und starten. Beim ersten Start prüft die portable App die üblichen Installationsordner und übernimmt vorhandene Daten in einer Kopie unter `%LOCALAPPDATA%\Arbeitszeit-Rust`.
+`arbeitszeit.exe` aus dem versionierten Portable-ZIP entpacken und starten. Beim ersten Start prüft die portable App die üblichen Installationsordner und übernimmt vorhandene Daten in einer Kopie unter `%LOCALAPPDATA%\Arbeitszeit-Rust`.
 
 Wer nur die portable Variante verwendet hat, kann den Tracker im Infobereich beenden und danach das Setup starten. Es verwendet dann den bisherigen portablen Datenordner.
 
@@ -20,7 +20,7 @@ Wer nur die portable Variante verwendet hat, kann den Tracker im Infobereich bee
 
 Die Erfassung läuft in einem eigenen Hintergrundprozess. Das Schließen des Fensters blendet die Anzeige in den Infobereich aus. Über das Symbol im Infobereich lässt sie sich wieder öffnen oder zusammen mit der Erfassung beenden.
 
-Der Tracker sichert den aktuellen Stand bei jeder Messung. Beim laufenden Erfassen aktualisiert er die Tages-CSV ungefähr einmal pro Minute. Arbeitsbeginn, Tageswechsel und reguläres Beenden lösen zusätzlich einen Export aus.
+Der Tracker sichert Zustandsänderungen während der Erfassung und prüft ungefähr einmal pro Minute, ob der Tagesexport aktualisiert werden muss. Arbeitsbeginn, Tageswechsel und reguläres Beenden lösen zusätzlich eine Exportprüfung aus.
 
 ## Daten aus einem anderen Ordner übernehmen
 
@@ -38,6 +38,7 @@ Mit Rust und Windows-C++-Buildtools im Projektordner ausführen.
 
 ```powershell
 cargo test --locked
+dotnet tool install wix --version 5.0.2 --tool-path target/wix
 .\Build-RustPackage.ps1
 ```
 
@@ -47,4 +48,4 @@ Mit einer vollständigen MinGW-Umgebung im `PATH` kann alternativ der GNU-Toolch
 .\Build-RustPackage.ps1 -Toolchain stable-x86_64-pc-windows-gnu
 ```
 
-Die ZIPs `Arbeitszeit-OneClick.zip` und `Arbeitszeit-Rust-x64.zip` werden in `dist` erstellt.
+Das versionierte MSI, das Portable-ZIP, die EXE, das SHA-256-Manifest und die SBOM werden unter `dist\<Version>` erstellt. Der lokale Standardbuild ist unsigniert. [Code Signing](CODE-SIGNING.md)

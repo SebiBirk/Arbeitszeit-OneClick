@@ -1,11 +1,27 @@
-use crate::store::{Result, Store};
+use crate::{
+    paths,
+    store::{Result, Store},
+};
 use chrono::{Duration, Local};
 use std::{
-    io,
+    ffi::OsString,
+    fs, io,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    ptr::{null, null_mut},
     time::{Duration as StdDuration, Instant},
+};
+use windows::{
+    Win32::{
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize, IPersistFile,
+        },
+        UI::Shell::{IShellLinkW, ShellLink},
+    },
+    core::{Interface, PCWSTR},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -13,24 +29,40 @@ use windows_sys::Win32::{
         WAIT_OBJECT_0,
     },
     System::{
+        Com::CoTaskMemFree,
+        LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories},
+        Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW},
         SystemInformation::GetTickCount,
         Threading::{CREATE_NO_WINDOW, CreateMutexW, ReleaseMutex, WaitForSingleObject},
     },
     UI::{
         Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-            NOTIFYICONDATAW, Shell_NotifyIconW,
+            FOLDERID_LocalAppData, FOLDERID_Startup, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO,
+            NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SHGetKnownFolderPath,
+            Shell_NotifyIconW, ShellExecuteW,
         },
         WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, HWND_MESSAGE, IDI_INFORMATION, LoadIconW, MB_ICONERROR,
-            MB_OK, MessageBoxW,
+            MB_OK, MessageBoxW, SW_SHOWNORMAL,
         },
     },
 };
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+pub fn restrict_dll_search() -> io::Result<()> {
+    // Restrict implicit runtime DLL loads to Windows' system directory.
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn idle() -> Duration {
@@ -107,17 +139,36 @@ pub fn legacy_tracker_lock() -> Result<Mutex> {
     })
 }
 
+fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
+    let mut buffer = null_mut();
+    // Shell returns an allocated, nul-terminated UTF-16 string on success.
+    unsafe {
+        let result = SHGetKnownFolderPath(id, 0, null_mut(), &mut buffer);
+        let path = if result >= 0 && !buffer.is_null() {
+            let length = (0..).take_while(|&index| *buffer.add(index) != 0).count();
+            Ok(PathBuf::from(OsString::from_wide(
+                std::slice::from_raw_parts(buffer, length),
+            )))
+        } else {
+            Err(io::Error::other(format!(
+                "Windows-Ordner konnte nicht ermittelt werden ({result:#x})."
+            )))
+        };
+        CoTaskMemFree(buffer.cast());
+        path
+    }
+}
+
+pub fn local_app_data() -> io::Result<PathBuf> {
+    known_folder(&FOLDERID_LocalAppData)
+}
+
 pub fn default_dir() -> Result<PathBuf> {
-    let root = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
-        io::Error::other("Windows hat keinen lokalen Anwendungsordner bereitgestellt.")
-    })?;
-    Ok(PathBuf::from(root).join("Arbeitszeit-Rust"))
+    Ok(local_app_data()?.join("Arbeitszeit-Rust"))
 }
 
 pub fn legacy_dir() -> Option<PathBuf> {
-    let preferred = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|path| path.join("Arbeitszeit"));
+    let preferred = local_app_data().ok().map(|path| path.join("Arbeitszeit"));
     preferred
         .into_iter()
         .chain([PathBuf::from(r"C:\Arbeitszeit")])
@@ -141,14 +192,17 @@ pub fn legacy_dir() -> Option<PathBuf> {
 }
 
 pub fn start_tracker(dir: &Path, installed: bool) -> Result<()> {
+    if Mutex::acquire(dir, "Tracker", 0)?.is_none() {
+        return Ok(());
+    }
     let mut command = Command::new(std::env::current_exe()?);
     if installed {
         command.arg("--installed");
     }
     command
-        .arg("--tracker")
-        .arg("--data-dir")
+        .args(["--tracker", "--data-dir"])
         .arg(dir)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -156,60 +210,124 @@ pub fn start_tracker(dir: &Path, installed: bool) -> Result<()> {
     Ok(())
 }
 
-const STARTUP_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-fn startup_name(installed: bool) -> &'static str {
-    if installed {
-        "ArbeitszeitOneClick"
-    } else {
-        "ArbeitszeitRust"
+pub fn autostart_allowed() -> bool {
+    let key = wide(r"SOFTWARE\Policies\Arbeitszeit");
+    let value = wide("DisableAutostart");
+    let mut disabled = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // The DWORD buffer and its size match RRF_RT_REG_DWORD.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut disabled as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    match result {
+        0 => disabled == 0,
+        2 | 3 => true, // Policy key or value absent.
+        _ => false,
     }
+}
+
+fn startup_link(installed: bool) -> io::Result<PathBuf> {
+    Ok(known_folder(&FOLDERID_Startup)?.join(if installed {
+        "Arbeitszeit.lnk"
+    } else {
+        "Arbeitszeit Portable.lnk"
+    }))
 }
 
 pub fn autostart_enabled(installed: bool) -> bool {
-    Command::new("reg.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["query", STARTUP_KEY, "/v", startup_name(installed)])
-        .output()
-        .is_ok_and(|output| output.status.success())
+    autostart_allowed() && startup_link(installed).is_ok_and(|link| paths::open(&link).is_ok())
 }
 
 pub fn set_autostart(dir: &Path, enabled: bool, installed: bool) -> Result<()> {
-    let mut command = Command::new("reg.exe");
-    command.creation_flags(CREATE_NO_WINDOW);
-    let name = startup_name(installed);
-    if enabled {
-        let executable = std::env::current_exe()?;
-        let dir = display_path(dir);
-        let installed_option = if installed { " --installed" } else { "" };
-        let value = format!(
-            r#""{}" --tray{installed_option} --data-dir "{}""#,
-            executable.display(),
-            dir
-        );
-        command.args([
-            "add",
-            STARTUP_KEY,
-            "/v",
-            name,
-            "/t",
-            "REG_SZ",
-            "/d",
-            &value,
-            "/f",
-        ]);
-    } else {
-        command.args(["delete", STARTUP_KEY, "/v", name, "/f"]);
+    let link = startup_link(installed)?;
+    let _parents = paths::file_path(&link)?;
+    if !enabled {
+        return match fs::remove_file(link) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        };
     }
-    if !command.output()?.status.success() {
-        return Err(io::Error::other("Windows konnte den Autostart nicht ändern.").into());
+    if !autostart_allowed() {
+        return Err(io::Error::other(
+            "Der Autostart ist durch die Computerrichtlinie deaktiviert.",
+        )
+        .into());
     }
+    let executable = wide_path(&std::env::current_exe()?);
+    let option = if installed { " --installed" } else { "" };
+    let folder = wide_path(dir);
+    let mut arguments = wide(&format!("--login{option} --data-dir \""));
+    arguments.pop();
+    let folder = &folder[..folder.len() - 1];
+    arguments.extend_from_slice(folder);
+    arguments.extend(std::iter::repeat_n(
+        b'\\' as u16,
+        folder
+            .iter()
+            .rev()
+            .take_while(|&&value| value == b'\\' as u16)
+            .count(),
+    ));
+    arguments.extend([b'"' as u16, 0]);
+    let temporary =
+        tempfile::NamedTempFile::with_suffix_in(".lnk", link.parent().expect("startup folder"))?
+            .into_temp_path();
+    let destination = wide_path(&temporary);
+    // Initialize COM on the UI thread and balance successful initialization,
+    // including S_FALSE when the shell integration already initialized it.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let saved = (|| -> windows::core::Result<()> {
+            let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            shortcut.SetPath(PCWSTR(executable.as_ptr()))?;
+            shortcut.SetArguments(PCWSTR(arguments.as_ptr()))?;
+            shortcut
+                .cast::<IPersistFile>()?
+                .Save(PCWSTR(destination.as_ptr()), true)
+        })();
+        CoUninitialize();
+        saved.map_err(|error| io::Error::other(error.to_string()))?;
+    }
+    paths::file_path(&link)?;
+    temporary.persist(link)?;
     Ok(())
 }
 
 pub fn open_in_windows(path: &Path) -> Result<()> {
-    Command::new("explorer.exe")
-        .arg(display_path(path))
-        .spawn()?;
+    if path.is_dir() {
+        paths::directory(path, false)?;
+    } else {
+        paths::open(path)?;
+        if path.extension().and_then(|extension| extension.to_str()) != Some("html") {
+            return Err(io::Error::other("Ungültiges Berichtsformat.").into());
+        }
+    }
+    let file = wide(&display_path(path));
+    let verb = wide("open");
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(io::Error::other("Windows konnte den Bericht nicht öffnen.").into());
+    }
     Ok(())
 }
 

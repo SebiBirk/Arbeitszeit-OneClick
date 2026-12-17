@@ -1,6 +1,6 @@
 # Arbeitszeit OneClick
 
-Seit Version 2 läuft Arbeitszeit OneClick als native Rust-Anwendung für Windows. Bedienung und Build stehen in [README-Rust.md](README-Rust.md).
+Arbeitszeit OneClick ist eine native Rust-Anwendung für Windows. Bedienung und Build stehen in [README-Rust.md](README-Rust.md).
 
 Arbeitszeit OneClick ist eine lokale Arbeitszeiterfassung für Windows. Das Tool
 zeichnet Arbeitsbeginn, Arbeitsende und Nettoarbeitszeit auf, berücksichtigt
@@ -12,7 +12,7 @@ keinen Cloud-Dienst und kein Benutzerkonto.
 
 ## Funktionen
 
-- automatische Erfassung nach der Windows-Anmeldung
+- automatische Erfassung nach der Windows-Anmeldung bei aktiviertem Autostart
 - frei einstellbarer Start-Offset vor der ersten Aktivität des Tages
 - konfigurierbare Tages- und Wochenziele
 - automatische Pausenerkennung in definierbaren Zeitfenstern
@@ -26,14 +26,13 @@ keinen Cloud-Dienst und kein Benutzerkonto.
 - Export eines erweiterten Arbeitszeitberichts als HTML beziehungsweise PDF
 - Benachrichtigung beim Erreichen des Tagesziels
 - Autostart beim Windows-Login mit Anzeige im Infobereich
-- Installation pro Benutzer, normalerweise ohne Administratorrechte
+- maschinenweites MSI und Betrieb mit normalen Benutzerrechten
 
 ## Schnellinstallation
 
-1. Unter **Releases** die Datei `Arbeitszeit-OneClick.zip` herunterladen.
-2. Die ZIP-Datei vollständig entpacken.
-3. `Arbeitszeit-Setup.cmd` aus dem entpackten Ordner starten.
-4. Eventuelle Windows-Sicherheitsabfragen prüfen und bestätigen.
+1. Das versionierte x64-MSI aus der Freigabe beziehen und über [Code Signing und Herkunftsprüfung](CODE-SIGNING.md) verifizieren.
+2. MSI mit Installationsrechten bereitstellen und Arbeitszeit anschließend im Startmenü öffnen.
+3. Für eine vorhandene 2.1-Installation den beschriebenen Wechsel vorbereiten. [Enterprise-Deployment](ENTERPRISE-DEPLOYMENT.md)
 
 Die OneClick-Installation verwendet standardmäßig diesen Ordner:
 
@@ -41,18 +40,7 @@ Die OneClick-Installation verwendet standardmäßig diesen Ordner:
 %LOCALAPPDATA%\Arbeitszeit
 ```
 
-Ein Upgrade verwendet den Ordner der bisherigen Installation weiter. Das Setup
-bevorzugt den Datenordner des registrierten Trackers. Ohne registrierten Tracker
-prüft es `%LOCALAPPDATA%\Arbeitszeit` und `C:\Arbeitszeit` und bevorzugt den
-Datenbestand mit mehr Tageszeilen. CSV-Dateien, Tätigkeiten und Einstellungen
-werden vor dem ersten Start der neuen Version gesichert.
-
-Das Setup legt Programmdateien unter `%LOCALAPPDATA%\Programs\Arbeitszeit` ab,
-aktualisiert die Verknüpfungen und startet die neue Anzeige im Infobereich.
-Anschließend entfernt es die alten Aufgaben und Programmdateien. Es hält die
-entfernten Dateien und Aufgabendefinitionen in der Sicherung vor.
-Beim nächsten Login startet die Anzeige für
-den aktuellen Windows-Benutzer automatisch.
+Das MSI installiert die Programmdateien unter `%ProgramFiles%\Arbeitszeit`. Der Autostart lässt sich in den Einstellungen aktivieren oder administrativ verwalten.
 
 ## Bedienung
 
@@ -125,19 +113,19 @@ geschlossen werden, da Excel sie während der Bearbeitung sperren kann.
 Das verteilbare Paket wird mit folgendem Befehl erstellt:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\Build-RustPackage.ps1"
+.\Build-RustPackage.ps1
 ```
 
 Das Ergebnis liegt anschließend unter:
 
 ```text
-dist\Arbeitszeit-OneClick.zip
+dist\2.2.0\Arbeitszeit-OneClick-2.2.0-x64.msi
 ```
 
 ## Tests
 
 ```powershell
 cargo test --locked
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-Features.ps1"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-RustInstaller.ps1"
+.\tests\Test-Features.ps1
+.\tests\Test-Msi.ps1 -PackageDirectory .\dist\2.2.0 -WixPath .\target\wix\wix.exe
 ```

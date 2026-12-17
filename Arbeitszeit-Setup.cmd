@@ -8,9 +8,9 @@ echo Arbeitszeit wird installiert...
 echo.
 
 if exist "%~dp0Install-Arbeitszeit-Rust.ps1" (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install-Arbeitszeit-Rust.ps1" %*
+    "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "%~dp0Install-Arbeitszeit-Rust.ps1" %*
 ) else (
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0Install-Arbeitszeit-OneClick.ps1" %*
+    "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "%~dp0Install-Arbeitszeit-OneClick.ps1" %*
 )
 set "exitCode=%ERRORLEVEL%"
 
