@@ -2,6 +2,7 @@ param(
     [string]$Toolchain = "",
     [string]$OutputDir = "",
     [string]$WixPath = (Join-Path $PSScriptRoot "target\wix\wix.exe"),
+    [string]$VerifiedBinary,
     [string]$SignToolPath,
     [ValidatePattern('^[0-9A-Fa-f]{40}$')][string]$SigningThumbprint,
     [uri]$TimestampUrl
@@ -41,12 +42,17 @@ function Sign-Artifact([string]$Path) {
 }
 
 $targetDir = Join-Path $PSScriptRoot "target"
-& $cargo.Source @toolchainArguments build --release --locked --target-dir $targetDir --manifest-path $manifest
-if ($LASTEXITCODE -ne 0) {
-    throw "Der Rust-Build ist fehlgeschlagen ($LASTEXITCODE)."
+$builtBinary = Join-Path $targetDir "release\arbeitszeit.exe"
+if ($VerifiedBinary) {
+    if (-not $SignToolPath) { throw 'Ein verifiziertes Binary nur fuer einen Signierlauf uebergeben.' }
+    $builtBinary = (Resolve-Path -LiteralPath $VerifiedBinary).ProviderPath
+} else {
+    & $cargo.Source @toolchainArguments build --release --locked --target-dir $targetDir --manifest-path $manifest
+    if ($LASTEXITCODE -ne 0) {
+        throw "Der Rust-Build ist fehlgeschlagen ($LASTEXITCODE)."
+    }
 }
 
-$builtBinary = Join-Path $targetDir "release\arbeitszeit.exe"
 $readme = Join-Path $PSScriptRoot "README-Rust.md"
 $null = New-Item -ItemType Directory -Path $OutputDir -Force
 $portableStage = Join-Path $OutputDir 'arbeitszeit.exe'

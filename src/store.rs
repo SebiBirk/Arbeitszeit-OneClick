@@ -59,15 +59,16 @@ pub fn field<'a>(row: &'a Row, name: &str) -> &'a str {
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match paths::read(path) {
-        Ok(bytes) => {
-            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            serde_json::from_slice(bytes)
-                .map(Some)
-                .map_err(|error| io::Error::other(format!("{} — {error}", path.display())).into())
-        }
+        Ok(bytes) => decode_json(path, &bytes).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+fn decode_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    serde_json::from_slice(bytes)
+        .map_err(|error| io::Error::other(format!("{} — {error}", path.display())).into())
 }
 
 pub fn managed_data_dir() -> Result<PathBuf> {
@@ -194,10 +195,14 @@ impl Table {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error.into()),
         };
+        Self::decode(path, file)
+    }
+
+    fn decode(path: &Path, reader: impl io::Read) -> Result<Self> {
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(b';')
             .flexible(true)
-            .from_reader(file);
+            .from_reader(reader);
         let mut headers: Vec<String> = reader.headers()?.iter().map(str::to_owned).collect();
         let encoded = headers
             .last()
@@ -288,27 +293,57 @@ impl Store {
             )
             .into());
         }
-        // Validate available files before copying any of them.
-        Table::read(&source.join(DAYS))?;
-        Table::read(&source.join(ACTIVITIES))?;
-        read_json::<Preferences>(&source.join(SETTINGS))?;
-        read_json::<Session>(&source.join(STATE))?;
-        read_json::<Todos>(&source.join(TODOS))?;
-        read_json::<Vec<Entry>>(&source.join(ENTRIES)).or_else(|_| {
-            read_json::<Entry>(&source.join(ENTRIES)).map(|entry| entry.map(|entry| vec![entry]))
-        })?;
-        let mut files = Vec::new();
+        let mut staged = Vec::new();
+        let _parents = paths::file_path(&self.dir.join(STATE))?;
         for name in [DAYS, ACTIVITIES, ENTRIES, SETTINGS, STATE, TODOS] {
-            match paths::read(&source.join(name)) {
-                Ok(bytes) => files.push((name, bytes)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            let path = source.join(name);
+            let bytes = match paths::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
+            };
+            // Validate precisely the bytes that will be installed.
+            match name {
+                DAYS | ACTIVITIES => {
+                    Table::decode(&path, bytes.as_slice())?;
+                }
+                SETTINGS => {
+                    decode_json::<Preferences>(&path, &bytes)?;
+                }
+                STATE => {
+                    decode_json::<Session>(&path, &bytes)?;
+                }
+                TODOS => {
+                    decode_json::<Todos>(&path, &bytes)?;
+                }
+                ENTRIES => {
+                    decode_json::<Vec<Entry>>(&path, &bytes).or_else(|_| {
+                        decode_json::<Entry>(&path, &bytes).map(|entry| vec![entry])
+                    })?;
+                }
+                _ => unreachable!("known import filename"),
             }
+            let mut temporary = NamedTempFile::new_in(&self.dir)?;
+            temporary.write_all(&bytes)?;
+            temporary.as_file().sync_all()?;
+            staged.push((self.dir.join(name), temporary));
         }
-        for (name, bytes) in &files {
-            atomic_write(&self.dir.join(name), |file| Ok(file.write_all(bytes)?))?;
+        let mut committed = Vec::with_capacity(staged.len());
+        for (path, temporary) in staged {
+            if let Err(error) = temporary.persist_noclobber(&path) {
+                for created in committed {
+                    if let Err(rollback) = fs::remove_file(created) {
+                        return Err(io::Error::other(format!(
+                            "Import fehlgeschlagen: {error}. Rücknahme fehlgeschlagen: {rollback}"
+                        ))
+                        .into());
+                    }
+                }
+                return Err(error.into());
+            }
+            committed.push(path);
         }
-        Ok(files.len())
+        Ok(committed.len())
     }
 
     pub fn path(&self) -> &Path {

@@ -299,10 +299,9 @@ fn run() -> Result<()> {
         .iter()
         .any(|name| store.path().join(name).exists())
             && let Some(source) = platform::legacy_dir()
+            && store.bootstrap(&source)? > 0
         {
-            if store.bootstrap(&source)? > 0 {
-                event_log::record(&store, "data", "import_completed");
-            }
+            event_log::record(&store, "data", "import_completed");
         }
     }
     if tracker || once {

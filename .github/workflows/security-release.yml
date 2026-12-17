@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       sign:
-        description: Use the protected enterprise signing runner
+        description: Sign using the certificate from the protected external Key Vault
         type: boolean
         default: false
       publish:
@@ -20,8 +20,6 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: '1.100.1'
-  CARGO_AUDIT_VERSION: '0.22.1'
-  CARGO_DENY_VERSION: '0.19.0'
 
 jobs:
   checks:
@@ -36,8 +34,22 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           rustup toolchain install "$env:RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$env:RUST_TOOLCHAIN"
-          cargo install cargo-audit --version "$env:CARGO_AUDIT_VERSION" --locked
-          cargo install cargo-deny --version "$env:CARGO_DENY_VERSION" --locked
+          $tools = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'rust-security')
+          function Get-VerifiedTool($url, $digest) {
+            $file = Join-Path $tools.FullName ($url.Split('/')[-1])
+            Invoke-WebRequest $url -OutFile $file
+            if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $digest) { throw 'Security tool digest mismatch' }
+            $file
+          }
+          $audit = Get-VerifiedTool 'https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.1/cargo-audit-x86_64-pc-windows-msvc-v0.22.1.zip' '1523eedc57675eff07b230c06dcd545f3cb04e0ebf92f4009218c79000279a74'
+          Expand-Archive -LiteralPath $audit -DestinationPath $tools.FullName
+          $deny = Get-VerifiedTool 'https://github.com/EmbarkStudios/cargo-deny/releases/download/0.19.0/cargo-deny-0.19.0-x86_64-pc-windows-msvc.tar.gz' '413f0e2ce780d0d14ba8e9339f9fb033419a8a971ec7714faec518e4a664bdb0'
+          & (Join-Path ([Environment]::SystemDirectory) tar.exe) -xf $deny -C $tools.FullName
+          foreach ($name in @('cargo-audit.exe', 'cargo-deny.exe')) {
+            $binary = @(Get-ChildItem -LiteralPath $tools.FullName -Recurse -File -Filter $name)
+            if ($binary.Count -ne 1) { throw "Expected one $name in pinned package" }
+            $binary[0].DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
       - name: Format, lint, test and audit
         shell: pwsh
         run: |
@@ -72,12 +84,11 @@ jobs:
         shell: pwsh
         run: ./tests/Test-Msi.ps1 -PackageDirectory dist/verified -WixPath target/wix/wix.exe
       - name: Attest the build
-        if: ${{ github.event_name != 'pull_request' && !inputs.sign }}
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: dist/verified/*
       - name: Upload tested artifacts
-        if: ${{ !inputs.sign }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: windows-unsigned
@@ -86,31 +97,75 @@ jobs:
 
   signed-package:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.sign && startsWith(github.ref, 'refs/tags/v') }}
-    needs: checks
+    needs: package
     environment: enterprise-signing
-    runs-on: [self-hosted, Windows, X64, enterprise-signing]
+    runs-on: windows-2025
     permissions:
       contents: read
       id-token: write
       attestations: write
       artifact-metadata: write
+    env:
+      AZURE_CORE_OUTPUT: none
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Build with the externally provisioned certificate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-unsigned
+          path: target/unsigned
+      - name: Verify the tested unsigned payload
         shell: pwsh
         env:
-          SIGNTOOL_PATH: ${{ vars.SIGNTOOL_PATH }}
-          SIGNING_THUMBPRINT: ${{ vars.SIGNING_THUMBPRINT }}
-          TIMESTAMP_URL: ${{ vars.TIMESTAMP_URL }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          if (!$env:SIGNTOOL_PATH -or !$env:SIGNING_THUMBPRINT -or !$env:TIMESTAMP_URL) { throw 'Signing configuration incomplete' }
+          gh attestation verify target/unsigned/SHA256SUMS.txt --repo "$env:GITHUB_REPOSITORY" --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/security-release.yml"
+          ./tests/Test-ReleaseFiles.ps1 -Directory target/unsigned | Out-Null
+          $info = Get-Content target/unsigned/BUILD-INFO.json | ConvertFrom-Json
+          if ($info.dirty -or $info.commit -ne $env:GITHUB_SHA -or $env:GITHUB_REF_NAME -ne "v$($info.version)") {
+            throw 'Tag and tested unsigned payload disagree'
+          }
           rustup toolchain install "$env:RUST_TOOLCHAIN" --profile minimal
           rustup default "$env:RUST_TOOLCHAIN"
           dotnet tool install wix --version 5.0.2 --tool-path target/wix
-          ./Build-RustPackage.ps1 -OutputDir dist/verified -SignToolPath $env:SIGNTOOL_PATH -SigningThumbprint $env:SIGNING_THUMBPRINT -TimestampUrl $env:TIMESTAMP_URL
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+      - uses: Azure/login@7ddb5af1ef8758cf1353cf3b42f940aee27ba21c
+        with:
+          client-id: ${{ vars.AZURE_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_SIGNING_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SIGNING_SUBSCRIPTION_ID }}
+      - name: Sign on the ephemeral runner
+        shell: pwsh
+        env:
+          SIGNING_THUMBPRINT: ${{ vars.SIGNING_THUMBPRINT }}
+          TIMESTAMP_URL: ${{ vars.TIMESTAMP_URL }}
+          KEY_VAULT_NAME: ${{ vars.KEY_VAULT_NAME }}
+          KEY_VAULT_CERT_SECRET: ${{ vars.KEY_VAULT_CERT_SECRET }}
+          KEY_VAULT_CERT_VERSION: ${{ vars.KEY_VAULT_CERT_VERSION }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:SIGNING_THUMBPRINT -notmatch '^[0-9A-Fa-f]{40}$' -or
+              !$env:TIMESTAMP_URL -or !$env:KEY_VAULT_NAME -or !$env:KEY_VAULT_CERT_SECRET -or !$env:KEY_VAULT_CERT_VERSION) {
+            throw 'Signing configuration incomplete'
+          }
+          $signTool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" |
+            Sort-Object { [Version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$signTool) { throw 'Windows SDK SignTool missing' }
+          $certificateFile = Join-Path $env:RUNNER_TEMP ('signing-' + [guid]::NewGuid().ToString('N') + '.pfx')
+          $certPath = "Cert:/CurrentUser/My/$env:SIGNING_THUMBPRINT"
+          if (Test-Path $certPath) { throw 'The signing certificate already exists on the runner' }
+          try {
+            az keyvault secret download --vault-name "$env:KEY_VAULT_NAME" --name "$env:KEY_VAULT_CERT_SECRET" --version "$env:KEY_VAULT_CERT_VERSION" --encoding base64 --file "$certificateFile" --only-show-errors --output none
+            Import-PfxCertificate -FilePath $certificateFile -CertStoreLocation Cert:/CurrentUser/My | Out-Null
+            if (!(Test-Path $certPath) -or !(Get-Item $certPath).HasPrivateKey) { throw 'Provisioned signer does not match the pinned identity' }
+            Remove-Item -LiteralPath $certificateFile -Force
+            ./Build-RustPackage.ps1 -OutputDir dist/verified -VerifiedBinary target/unsigned/arbeitszeit.exe -SignToolPath $signTool.FullName -SigningThumbprint $env:SIGNING_THUMBPRINT -TimestampUrl $env:TIMESTAMP_URL
+          } finally {
+            if (Test-Path -LiteralPath $certificateFile) { Remove-Item -LiteralPath $certificateFile -Force }
+            if (Test-Path $certPath) { Remove-Item -Path $certPath -DeleteKey -Force }
+          }
       - name: Attest signed artifacts
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
@@ -153,9 +208,12 @@ jobs:
           }
           gh attestation verify candidate/SHA256SUMS.txt --repo "$env:GITHUB_REPOSITORY" --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/security-release.yml"
           $assets = ./tests/Test-ReleaseFiles.ps1 -Directory candidate
-          gh release create "$env:GITHUB_REF_NAME" @assets --repo "$env:GITHUB_REPOSITORY" --verify-tag --title "Arbeitszeit $($info.version)" --notes "Authenticode $($info.authenticode). Verify SHA256SUMS.txt and the build attestation before deployment."
-          gh release download "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --dir published
-          if ((Get-FileHash candidate/SHA256SUMS.txt).Hash -ne (Get-FileHash published/SHA256SUMS.txt).Hash) {
-            throw 'Published manifest digest mismatch'
+          gh release create "$env:GITHUB_REF_NAME" @assets --repo "$env:GITHUB_REPOSITORY" --verify-tag --draft --title "Arbeitszeit $($info.version)" --notes "Authenticode $($info.authenticode). Verify SHA256SUMS.txt and the build attestation before deployment."
+          gh release download "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --dir uploaded
+          if ((Get-FileHash candidate/SHA256SUMS.txt).Hash -ne (Get-FileHash uploaded/SHA256SUMS.txt).Hash) {
+            throw 'Uploaded manifest digest mismatch'
           }
-          ./tests/Test-ReleaseFiles.ps1 -Directory published | Out-Null
+          ./tests/Test-ReleaseFiles.ps1 -Directory uploaded | Out-Null
+          gh release edit "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --draft=false
+          $release = gh release view "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --json isDraft,tagName | ConvertFrom-Json
+          if ($release.isDraft -or $release.tagName -ne $env:GITHUB_REF_NAME) { throw 'Release verification failed' }

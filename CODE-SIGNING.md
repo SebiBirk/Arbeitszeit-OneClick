@@ -6,7 +6,9 @@ Die IT provisioniert das Authenticode-Zertifikat mit Code-Signing-EKU und zugeh�
 .\Build-RustPackage.ps1 -SignToolPath $signTool -SigningThumbprint $publisher -TimestampUrl $timestamp
 ```
 
-Die Standardausgabe trägt in `BUILD-INFO.json` den Status `UNSIGNED`. Im signierten CI-Lauf stellt ein geschützter Signing-Runner das Zertifikat bereit. Die GitHub-Umgebung `enterprise-signing` benötigt die Variablen `SIGNTOOL_PATH`, `SIGNING_THUMBPRINT` und `TIMESTAMP_URL`. Der Schlüssel bleibt beim Anbieter beziehungsweise im geschützten Zertifikatspeicher.
+Die Standardausgabe trägt in `BUILD-INFO.json` den Status `UNSIGNED`. Im optionalen CI-Signierlauf prüft ein kurzlebiger GitHub-Runner zuerst das getestete, attestierte Paket. Danach bezieht er per OIDC ein extern bereitgestelltes, exportierbares Unternehmenszertifikat aus Azure Key Vault. Der Workflow importiert es für den Signierlauf und entfernt anschließend PFX und Schlüssel aus dem Runner. Für Hardwarezertifikate bleibt die oben gezeigte Variante mit einem von der IT verwalteten SignTool verfügbar. [Azure Key Vault-Zertifikatexport](https://learn.microsoft.com/en-us/azure/key-vault/certificates/how-to-export-certificate)
+
+Die Umgebung `enterprise-signing` muss vor Nutzung auf freigegebene Release-Tags und manuelle Freigabe beschränkt werden. Konfiguriere `AZURE_SIGNING_CLIENT_ID`, `AZURE_SIGNING_TENANT_ID`, `AZURE_SIGNING_SUBSCRIPTION_ID`, `KEY_VAULT_NAME`, `KEY_VAULT_CERT_SECRET`, `KEY_VAULT_CERT_VERSION`, `SIGNING_THUMBPRINT` und `TIMESTAMP_URL`. Begrenze die Azure-Identität auf den OIDC-Subject dieser Umgebung und auf Lesezugriff für das konkrete Zertifikat-Secret. Für Veröffentlichung verwendet der Workflow die separate Umgebung `release`. Konfiguriere dort ebenfalls die Freigabe durch einen Verantwortlichen. [GitHub OIDC für Azure](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-azure)
 
 ## Prüfung vor Installation oder Update
 

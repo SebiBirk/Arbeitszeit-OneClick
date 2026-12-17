@@ -96,10 +96,10 @@ impl TodoPanel {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, paint: Paint, store: &Store) {
-        if self.editor.is_none() {
-            if let Some(error) = &self.error {
-                ui.label(RichText::new(error).color(paint.warning));
-            }
+        if self.editor.is_none()
+            && let Some(error) = &self.error
+        {
+            ui.label(RichText::new(error).color(paint.warning));
         }
         if ui.available_width() >= 710.0 {
             ui.horizontal_top(|ui| {
